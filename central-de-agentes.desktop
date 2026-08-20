@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Central de Agentes
+Comment=Abra varias sessoes do Claude Code e Codex
+Exec=central-agents-gui
+Icon=utilities-terminal
+Terminal=false
+Categories=Development;Utility;
+StartupNotify=true

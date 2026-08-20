@@ -1,0 +1,11 @@
+# Configuração pessoal — pode conter contas, caminhos locais e preferências.
+perfis.json
+estado.json
+
+# Arquivos gerados localmente.
+__pycache__/
+*.py[cod]
+*.bak*
+graphify-out/
+ANALISE-BUGS-GARGALOS.md
+.DS_Store
