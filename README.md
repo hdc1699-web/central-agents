@@ -155,6 +155,23 @@ normal do terminal é preservada.
 O total local é informativo. O limite oficial é definido pelo serviço; quando o
 Codex registra o percentual do plano, ele também aparece no painel.
 
+## Repositório de arquivos da sessão
+
+O rodapé do painel possui a gaveta compacta **📎 Arquivos**. Ela reúne, por
+agente, documentos e artefatos criados ou alterados na worktree, inclusive
+arquivos ainda não commitados e arquivos presentes nos commits feitos durante a
+sessão. Relatórios, PDFs, documentos Office, planilhas, apresentações, imagens,
+HTML e arquivos de texto são reconhecidos.
+
+Cada agente também recebe a variável `CENTRAL_AGENTS_OUTPUT_DIR` e uma instrução
+para copiar entregas destinadas ao usuário para a pasta oficial da sessão em
+`~/.local/share/central-agentes/arquivos/`. Código-fonte permanece na worktree.
+
+- Clique em um arquivo para abri-lo no aplicativo padrão.
+- Use **Abrir pasta** para acessar o repositório da sessão no gerenciador de
+  arquivos.
+- Arraste um item da gaveta para uma pasta do Nautilus para copiá-lo.
+
 ## Navegador embutido
 
 Cada card possui a flag **NAVEGADOR**. Quando habilitada, o agente pode usar

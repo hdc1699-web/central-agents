@@ -46,6 +46,8 @@ ENV_CONTEXT_BASE = Path.home()/".local/share/central-agentes/contextos"
 RESUME_BASE = Path.home()/".local/share/central-agentes/retomadas"
 KANBAN_FILE = Path.home()/".local/share/central-agentes/kanban.json"
 WORKSPACE_USAGE_FILE = Path.home()/".local/share/central-agentes/consumo-workspaces.json"
+ARTIFACT_BASE = Path.home()/".local/share/central-agentes/arquivos"
+ARTIFACT_EXTENSIONS = {".md",".txt",".pdf",".doc",".docx",".odt",".xls",".xlsx",".ods",".csv",".ppt",".pptx",".odp",".html",".htm",".png",".jpg",".jpeg",".webp",".svg",".json",".yaml",".yml"}
 KANBAN_STAGES = (("backlog","BACKLOG"),("ready","PRONTO"),("doing","EM ANDAMENTO"),
                  ("review","REVISÃO"),("done","CONCLUÍDO"))
 ESPERA_DIGITACAO = 0.30       # s entre tentativas de entregar num quadrante sendo digitado
@@ -748,6 +750,15 @@ class TerminalPanel(Gtk.Box):
         self.split=Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL); self.split.pack1(self.overlay_grade,True,False); self.split.pack2(self.browser,True,False)
         panel_shell=Gtk.Box(); panel_shell.get_style_context().add_class("panel-shell")
         panel_content=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=0,margin=10); panel_content.get_style_context().add_class("panel-content"); panel_content.pack_start(self.split,True,True,0)
+        self.artifact_revealer=Gtk.Revealer(); self.artifact_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_UP); self.artifact_revealer.set_transition_duration(140)
+        artifact_box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=3); artifact_box.get_style_context().add_class("artifact-shelf")
+        artifact_header=Gtk.Box(spacing=5); self.artifact_toggle=Gtk.ToggleButton(label="📎 Arquivos · 0"); self.artifact_toggle.set_tooltip_text("Entregas e documentos produzidos pelos agentes nesta sessão")
+        self.artifact_toggle.get_style_context().add_class("artifact-toggle"); self.artifact_toggle.connect("toggled",lambda button:self.artifact_revealer.set_reveal_child(button.get_active()))
+        artifact_folder=Gtk.Button(label="Abrir pasta"); artifact_folder.set_tooltip_text("Abrir o repositório de arquivos desta sessão"); artifact_folder.get_style_context().add_class("artifact-folder"); artifact_folder.connect("clicked",self.open_artifact_folder)
+        artifact_header.pack_start(self.artifact_toggle,True,True,0); artifact_header.pack_end(artifact_folder,False,False,0)
+        self.artifact_flow=Gtk.FlowBox(); self.artifact_flow.set_selection_mode(Gtk.SelectionMode.NONE); self.artifact_flow.set_column_spacing(5); self.artifact_flow.set_row_spacing(4); self.artifact_flow.set_max_children_per_line(12)
+        artifact_scroll=Gtk.ScrolledWindow(); artifact_scroll.set_policy(Gtk.PolicyType.AUTOMATIC,Gtk.PolicyType.NEVER); artifact_scroll.set_size_request(-1,76); artifact_scroll.add(self.artifact_flow)
+        artifact_box.pack_start(artifact_header,False,False,0); self.artifact_revealer.add(artifact_scroll); artifact_box.pack_start(self.artifact_revealer,False,False,0); panel_content.pack_end(artifact_box,False,False,0)
         panel_shell.pack_start(panel_content,True,True,0)
         self.root_overlay=Gtk.Overlay(); self.root_overlay.get_style_context().add_class("panel-root"); self.root_overlay.add(panel_shell)
         self.pack_start(self.root_overlay,True,True,0)
@@ -780,6 +791,7 @@ class TerminalPanel(Gtk.Box):
         self.connect("destroy",self.panel_destroyed)
         GLib.timeout_add_seconds(15,self.update_cycle_status)
         GLib.timeout_add_seconds(120,self.autosave_resume)
+        self.artifact_signature=None; self.artifact_scanning=False; GLib.timeout_add_seconds(5,self.refresh_artifacts); GLib.idle_add(self.refresh_artifacts)
         self.apply_theme(self.orchestration.get("theme","dracula"))
         embedded_host.attach_panel(self)
     def panel_visible(self):
@@ -844,6 +856,81 @@ class TerminalPanel(Gtk.Box):
         GLib.idle_add(arrange)
     def hide_browser(self):
         self.browser.hide(); self.browser.set_no_show_all(True); GLib.idle_add(self.reflow_after_resize)
+    def artifact_session_dir(self):
+        return ARTIFACT_BASE/f"{safe_name(self.project.name)}-{self.project.id}"/self.panel_id
+    def open_artifact_folder(self,_button=None):
+        folder=self.artifact_session_dir(); folder.mkdir(parents=True,exist_ok=True)
+        try:subprocess.Popen(["xdg-open",str(folder)],start_new_session=True)
+        except OSError as error:print(f"Não foi possível abrir {folder}: {error}",file=sys.stderr)
+    def open_artifact(self,_button,path):
+        try:subprocess.Popen(["xdg-open",str(path)],start_new_session=True)
+        except OSError as error:print(f"Não foi possível abrir {path}: {error}",file=sys.stderr)
+    def artifact_drag_data(self,_button,_context,data,_info,_time,path):
+        data.set_uris([path.resolve().as_uri()])
+    def discover_artifacts(self):
+        """Entrega oficial + documentos alterados no Git, sem varrer node_modules inteiros."""
+        found={}
+        session_root=self.artifact_session_dir()
+        if session_root.is_dir():
+            try:
+                for path in session_root.rglob("*"):
+                    if not path.is_file() or path.suffix.lower() not in ARTIFACT_EXTENSIONS:continue
+                    try:resolved=path.resolve(); stat=resolved.stat(); relative=resolved.relative_to(session_root.resolve())
+                    except (OSError,ValueError):continue
+                    owner=(relative.parts[0].rsplit("-",1)[0] if len(relative.parts)>1 else "Sessão anterior").replace("-"," ")
+                    found[str(resolved)]=(owner,resolved,stat.st_mtime,stat.st_size)
+            except OSError:pass
+        for entry in self.entries:
+            owner=entry.get("name") or entry["profile"].name; paths=[]; output=Path(entry.get("artifact_dir") or self.artifact_session_dir()/f"{safe_name(owner)}-{entry['id']}")
+            if output.is_dir():
+                try:paths.extend(p for p in output.rglob("*") if p.is_file() and p.suffix.lower() in ARTIFACT_EXTENSIONS)
+                except OSError:pass
+            roots=set()
+            for folder in entry.get("folders") or []:
+                try:
+                    result=subprocess.run(["git","-C",folder,"rev-parse","--show-toplevel"],text=True,capture_output=True,timeout=2)
+                    if result.returncode==0:roots.add(Path(result.stdout.strip()))
+                except (OSError,subprocess.TimeoutExpired):pass
+            for root in roots:
+                try:
+                    status=subprocess.run(["git","-C",str(root),"status","--porcelain","--untracked-files=all"],text=True,capture_output=True,timeout=3).stdout
+                    for line in status.splitlines():
+                        raw=line[3:].strip().strip('"'); raw=raw.split(" -> ")[-1]; candidate=root/raw
+                        if candidate.is_file() and candidate.suffix.lower() in ARTIFACT_EXTENSIONS:paths.append(candidate)
+                    committed=subprocess.run(["git","-C",str(root),"log",f"--since=@{int(entry.get('started',time.time()))}","--name-only","--pretty=format:"],text=True,capture_output=True,timeout=3).stdout
+                    for raw in committed.splitlines():
+                        candidate=root/raw.strip()
+                        if candidate.is_file() and candidate.suffix.lower() in ARTIFACT_EXTENSIONS:paths.append(candidate)
+                except (OSError,subprocess.TimeoutExpired):pass
+            for path in paths:
+                try:resolved=path.resolve(); stat=resolved.stat()
+                except OSError:continue
+                found[str(resolved)]=(owner,resolved,stat.st_mtime,stat.st_size)
+        return sorted(found.values(),key=lambda item:item[2],reverse=True)
+    def refresh_artifacts(self):
+        if self.closed:return False
+        if self.artifact_scanning:return True
+        self.artifact_scanning=True
+        def scan():
+            try:artifacts=self.discover_artifacts()
+            except Exception:
+                traceback.print_exc(); artifacts=[]
+            GLib.idle_add(self.apply_artifacts,artifacts)
+        threading.Thread(target=scan,daemon=True).start(); return True
+    def apply_artifacts(self,artifacts):
+        self.artifact_scanning=False
+        if self.closed:return False
+        signature=tuple((str(path),mtime,size,owner) for owner,path,mtime,size in artifacts)
+        if signature==self.artifact_signature:return False
+        self.artifact_signature=signature
+        for child in self.artifact_flow.get_children():self.artifact_flow.remove(child)
+        targets=[Gtk.TargetEntry.new("text/uri-list",0,0)]
+        for owner,path,_mtime,size in artifacts[:80]:
+            label=f"{owner} · {path.name}"; button=Gtk.Button(label=label); button.set_tooltip_text(f"{path}\n{size/1024:.1f} KB · clique para abrir ou arraste para uma pasta")
+            button.get_style_context().add_class("artifact-file"); button.connect("clicked",self.open_artifact,path)
+            button.drag_source_set(Gdk.ModifierType.BUTTON1_MASK,targets,Gdk.DragAction.COPY); button.connect("drag-data-get",self.artifact_drag_data,path)
+            self.artifact_flow.add(button)
+        self.artifact_toggle.set_label(f"📎 Arquivos · {len(artifacts)}"); self.artifact_flow.show_all(); return False
     def browser_projectile(self,entry):
         source=entry.get("mascote").widget if entry.get("mascote") else None
         if not source or not source.get_mapped() or not self.browser.target.get_mapped():return
@@ -902,6 +989,7 @@ class TerminalPanel(Gtk.Box):
             controlador.widget.set_no_show_all(True)  # subordinado nasce escondido se os mascotes estao desligados
         Path(config_dir).mkdir(parents=True,exist_ok=True)
         active_model=model or profile.default_model
+        artifact_dir=self.artifact_session_dir()/f"{safe_name(display_name)}-{session_id}"; artifact_dir.mkdir(parents=True,exist_ok=True)
         # o quadrante entra na grade ja, com status "preparando"; os git worktree add vao para uma
         # thread. Antes rodavam no main loop: medido 0,16 s (repo de 503 MB) e 0,39 s (1,3 GB) por
         # repositorio, ou seja ~6,6 s de UI congelada num spawn --count 12 com dois repos — e
@@ -910,7 +998,7 @@ class TerminalPanel(Gtk.Box):
                "plain":[],"frame":frame,"terminal":term,"label":label,"name":display_name,
                "role":role or "Agente geral","status":"preparando","mascote":controlador,"skin_id":skin_id,"persona_id":persona_store.get(persona_id)["id"],"auto_mode":bool(auto_mode),"browser_access":bool(browser_access),
                "started":time.time(),"pid":None,"pause_button":pause,"configure_button":configure,"live_status":live_status,
-               "feature_button":feature,"drag_handle":move}
+               "feature_button":feature,"drag_handle":move,"artifact_dir":str(artifact_dir)}
         reorder_targets=[Gtk.TargetEntry.new("application/x-central-agent",Gtk.TargetFlags.SAME_APP,0)]
         move.drag_source_set(Gdk.ModifierType.BUTTON1_MASK,reorder_targets,Gdk.DragAction.MOVE)
         move.connect("drag-data-get",lambda _w,_ctx,data,_info,_time,s=session_id:data.set_text(s,-1))
@@ -954,7 +1042,7 @@ class TerminalPanel(Gtk.Box):
             if profile.agent=="claude":env = GLib.environ_setenv(env,"DISABLE_AUTOUPDATER","1",True)
             for key,value in (("CENTRAL_AGENT_SOCKET",str(SOCKET_PATH)),("CENTRAL_AGENT_PANEL",self.panel_id),
                               ("CENTRAL_AGENT_SESSION",session_id),("CENTRAL_AGENT_TYPE",profile.agent),
-                              ("CENTRAL_AGENT_BROWSER","1" if browser_access else "0")):
+                              ("CENTRAL_AGENT_BROWSER","1" if browser_access else "0"),("CENTRAL_AGENTS_OUTPUT_DIR",str(artifact_dir))):
                 env = GLib.environ_setenv(env,key,value,True)
             guide = ("Você está na Central de Agentes e pode criar qualquer quantidade de subordinados visíveis. "
                      f"Quando necessário, execute: {CONTROL_COMMAND} spawn --count N --agent same --prompt 'tarefa'. "
@@ -968,6 +1056,9 @@ class TerminalPanel(Gtk.Box):
             guide += (f" O Pipeline persistente do Ambiente é a fonte oficial das demandas: `{CONTROL_COMMAND} task list` consulta o quadro; "
                       f"`{CONTROL_COMMAND} task list --mine` mostra apenas suas tarefas; "
                       f"`{CONTROL_COMMAND} task move T-ID doing|review|done` atualiza o cartão. Não declare uma demanda concluída sem movê-la para `done`.")
+            guide += (f" REPOSITÓRIO DE ARQUIVOS DA SESSÃO: {artifact_dir}. Todo documento ou artefato destinado ao usuário "
+                      "(relatório, especificação, PDF, planilha, apresentação, imagem ou HTML) deve ser salvo ou copiado para essa pasta ao concluir. "
+                      "Código-fonte continua na worktree. Informe o caminho final na resposta; a Central exibirá o arquivo na gaveta 📎 Arquivos.")
             if is_master:
                 policy=self.orchestration.get("policy","balanced"); policy_text=ORCHESTRATION_POLICIES.get(policy,ORCHESTRATION_POLICIES["balanced"])[1]
                 objective=self.orchestration.get("objective","").strip() or "Aguarde o objetivo do usuário."
