@@ -167,6 +167,19 @@ A gaveta usa uma lista compacta no estilo do Explorer do VS Code. A linha
 inteira representa o arquivo e pode ser arrastada para uma pasta, navegador ou
 Slack. O sistema publica o arquivo real, não apenas o texto do caminho.
 
+Ao expandir a gaveta, ela se transforma em um **Explorer integrado e
+redimensionável**:
+
+- **Entregas da sessão** agrupa documentos pelo agente que os produziu.
+- **Worktrees Git dos agentes** mostra a árvore real de código de cada terminal,
+  identificada pelo nome do agente e pela branch isolada.
+- Pastas são carregadas somente quando expandidas; `.git`, `node_modules`,
+  builds e caches não são varridos.
+- Código e textos abrem em preview interno com numeração de linhas; imagens são
+  exibidas dentro da Central.
+- O cabeçalho do preview permite copiar o caminho ou abrir no aplicativo
+  externo. Arraste o divisor superior para dar mais ou menos espaço ao Explorer.
+
 Cada agente também recebe a variável `CENTRAL_AGENTS_OUTPUT_DIR` e uma instrução
 para copiar entregas destinadas ao usuário para a pasta oficial da sessão em
 `~/.local/share/central-agentes/arquivos/`. Código-fonte permanece na worktree.

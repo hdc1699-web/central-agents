@@ -749,16 +749,16 @@ class TerminalPanel(Gtk.Box):
         self.browser=BrowserPane(self.hide_browser); self.browser.set_no_show_all(True); self.browser.hide()
         self.split=Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL); self.split.pack1(self.overlay_grade,True,False); self.split.pack2(self.browser,True,False)
         panel_shell=Gtk.Box(); panel_shell.get_style_context().add_class("panel-shell")
-        panel_content=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=0,margin=10); panel_content.get_style_context().add_class("panel-content"); panel_content.pack_start(self.split,True,True,0)
+        panel_content=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=0,margin=10); panel_content.get_style_context().add_class("panel-content")
         self.artifact_revealer=Gtk.Revealer(); self.artifact_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_UP); self.artifact_revealer.set_transition_duration(140)
         artifact_box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=3); artifact_box.get_style_context().add_class("artifact-shelf")
         artifact_header=Gtk.Box(spacing=5); self.artifact_toggle=Gtk.ToggleButton(label="▸  ARQUIVOS DA SESSÃO  0"); self.artifact_toggle.set_tooltip_text("Entregas e documentos produzidos pelos agentes nesta sessão")
         self.artifact_toggle.get_style_context().add_class("artifact-toggle"); self.artifact_toggle.connect("toggled",self.toggle_artifacts)
         artifact_folder=Gtk.Button(label="Abrir pasta"); artifact_folder.set_tooltip_text("Abrir o repositório de arquivos desta sessão"); artifact_folder.get_style_context().add_class("artifact-folder"); artifact_folder.connect("clicked",self.open_artifact_folder)
         artifact_header.pack_start(self.artifact_toggle,True,True,0); artifact_header.pack_end(artifact_folder,False,False,0)
-        self.artifact_list=Gtk.ListBox(); self.artifact_list.set_selection_mode(Gtk.SelectionMode.NONE); self.artifact_list.get_style_context().add_class("artifact-list")
-        artifact_scroll=Gtk.ScrolledWindow(); artifact_scroll.set_policy(Gtk.PolicyType.NEVER,Gtk.PolicyType.AUTOMATIC); artifact_scroll.set_size_request(-1,168); artifact_scroll.add(self.artifact_list)
-        artifact_box.pack_start(artifact_header,False,False,0); self.artifact_revealer.add(artifact_scroll); artifact_box.pack_start(self.artifact_revealer,False,False,0); panel_content.pack_end(artifact_box,False,False,0)
+        self.build_artifact_explorer(); self.artifact_revealer.add(self.artifact_explorer)
+        self.workspace_pane=Gtk.Paned(orientation=Gtk.Orientation.VERTICAL); self.workspace_pane.pack1(self.split,True,False); self.workspace_pane.pack2(self.artifact_revealer,False,False)
+        artifact_box.pack_start(artifact_header,False,False,0); panel_content.pack_start(self.workspace_pane,True,True,0); panel_content.pack_end(artifact_box,False,False,0)
         panel_shell.pack_start(panel_content,True,True,0)
         self.root_overlay=Gtk.Overlay(); self.root_overlay.get_style_context().add_class("panel-root"); self.root_overlay.add(panel_shell)
         self.pack_start(self.root_overlay,True,True,0)
@@ -791,7 +791,7 @@ class TerminalPanel(Gtk.Box):
         self.connect("destroy",self.panel_destroyed)
         GLib.timeout_add_seconds(15,self.update_cycle_status)
         GLib.timeout_add_seconds(120,self.autosave_resume)
-        self.artifact_signature=None; self.artifact_scanning=False; GLib.timeout_add_seconds(5,self.refresh_artifacts); GLib.idle_add(self.refresh_artifacts)
+        self.artifact_signature=None; self.artifact_count=0; self.artifact_scanning=False; GLib.timeout_add_seconds(5,self.refresh_artifacts); GLib.idle_add(self.refresh_artifacts)
         self.apply_theme(self.orchestration.get("theme","dracula"))
         embedded_host.attach_panel(self)
     def panel_visible(self):
@@ -856,11 +856,103 @@ class TerminalPanel(Gtk.Box):
         GLib.idle_add(arrange)
     def hide_browser(self):
         self.browser.hide(); self.browser.set_no_show_all(True); GLib.idle_add(self.reflow_after_resize)
+    def build_artifact_explorer(self):
+        """Explorer integrado: entregas + árvores das worktrees + preview local."""
+        self.artifact_explorer=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=0); self.artifact_explorer.set_size_request(-1,360); self.artifact_explorer.get_style_context().add_class("artifact-explorer")
+        toolbar=Gtk.Box(spacing=6,margin_start=8,margin_end=6,margin_top=4,margin_bottom=4); toolbar.get_style_context().add_class("artifact-toolbar")
+        title=Gtk.Label(label="EXPLORADOR",xalign=0); title.get_style_context().add_class("artifact-title")
+        self.artifact_location=Gtk.Label(label="Selecione um arquivo para visualizar",xalign=0); self.artifact_location.set_ellipsize(Pango.EllipsizeMode.MIDDLE); self.artifact_location.get_style_context().add_class("artifact-location")
+        self.artifact_copy=Gtk.Button(label="Copiar caminho"); self.artifact_copy.set_sensitive(False); self.artifact_copy.connect("clicked",self.copy_artifact_path)
+        self.artifact_external=Gtk.Button(label="Abrir externamente"); self.artifact_external.set_sensitive(False); self.artifact_external.connect("clicked",lambda _b:self.open_artifact(None,self.preview_path) if self.preview_path else None)
+        toolbar.pack_start(title,False,False,0); toolbar.pack_start(self.artifact_location,True,True,0); toolbar.pack_end(self.artifact_external,False,False,0); toolbar.pack_end(self.artifact_copy,False,False,0)
+        self.artifact_store=Gtk.TreeStore(str,str,str,bool,bool) # ícone, nome, caminho, diretório, carregado
+        self.artifact_tree=Gtk.TreeView(model=self.artifact_store); self.artifact_tree.set_headers_visible(False); self.artifact_tree.set_enable_search(True); self.artifact_tree.set_search_column(1); self.artifact_tree.get_style_context().add_class("artifact-tree")
+        column=Gtk.TreeViewColumn(); icon=Gtk.CellRendererPixbuf(); text=Gtk.CellRendererText(); text.set_property("ellipsize",Pango.EllipsizeMode.MIDDLE); column.pack_start(icon,False); column.add_attribute(icon,"icon-name",0); column.pack_start(text,True); column.add_attribute(text,"text",1); self.artifact_tree.append_column(column)
+        self.artifact_tree.connect("row-expanded",self.expand_artifact_tree); self.artifact_tree.connect("row-activated",self.activate_artifact_tree); self.artifact_tree.connect("cursor-changed",self.select_artifact_tree)
+        targets=[Gtk.TargetEntry.new("text/uri-list",0,0),Gtk.TargetEntry.new("x-special/gnome-copied-files",0,1),Gtk.TargetEntry.new("text/plain",0,2),Gtk.TargetEntry.new("UTF8_STRING",0,2)]
+        self.artifact_tree.enable_model_drag_source(Gdk.ModifierType.BUTTON1_MASK,targets,Gdk.DragAction.COPY); self.artifact_tree.connect("drag-data-get",self.artifact_tree_drag_data)
+        tree_scroll=Gtk.ScrolledWindow(); tree_scroll.set_policy(Gtk.PolicyType.AUTOMATIC,Gtk.PolicyType.AUTOMATIC); tree_scroll.set_min_content_width(275); tree_scroll.add(self.artifact_tree)
+        self.preview_path=None; self.preview_stack=Gtk.Stack(); self.preview_stack.get_style_context().add_class("artifact-preview")
+        empty=Gtk.Label(label="Selecione um arquivo na árvore\n\nCódigo, documentos de texto e imagens abrem aqui.",justify=Gtk.Justification.CENTER); empty.get_style_context().add_class("artifact-empty"); self.preview_stack.add_named(empty,"empty")
+        self.preview_text=Gtk.TextView(); self.preview_text.set_editable(False); self.preview_text.set_cursor_visible(True); self.preview_text.set_monospace(True); self.preview_text.set_wrap_mode(Gtk.WrapMode.NONE); self.preview_text.set_left_margin(10); self.preview_text.set_right_margin(10); self.preview_text.set_top_margin(8); self.preview_text.get_style_context().add_class("artifact-code")
+        text_scroll=Gtk.ScrolledWindow(); text_scroll.set_policy(Gtk.PolicyType.AUTOMATIC,Gtk.PolicyType.AUTOMATIC); text_scroll.add(self.preview_text); self.preview_stack.add_named(text_scroll,"text")
+        self.preview_image=Gtk.Image(); image_box=Gtk.Box(); image_box.set_halign(Gtk.Align.CENTER); image_box.set_valign(Gtk.Align.CENTER); image_box.pack_start(self.preview_image,True,True,12); image_scroll=Gtk.ScrolledWindow(); image_scroll.add_with_viewport(image_box); self.preview_stack.add_named(image_scroll,"image")
+        self.preview_message=Gtk.Label(justify=Gtk.Justification.CENTER); self.preview_message.set_line_wrap(True); self.preview_stack.add_named(self.preview_message,"message"); self.preview_stack.set_visible_child_name("empty")
+        split=Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL); split.pack1(tree_scroll,False,False); split.pack2(self.preview_stack,True,False); split.set_position(320)
+        self.artifact_explorer.pack_start(toolbar,False,False,0); self.artifact_explorer.pack_start(split,True,True,0)
+    def copy_artifact_path(self,_button):
+        if self.preview_path:Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(str(self.preview_path),-1)
+    def add_explorer_path(self,parent,label,path,icon=None):
+        path=Path(path); is_dir=path.is_dir(); node=self.artifact_store.append(parent,[icon or ("folder-symbolic" if is_dir else self.artifact_icon(path)),label,str(path),is_dir,not is_dir])
+        if is_dir:self.artifact_store.append(node,["","","",False,True])
+        return node
+    def rebuild_artifact_tree(self,artifacts):
+        self.artifact_store.clear(); delivery=self.artifact_store.append(None,["folder-documents-symbolic",f"ENTREGAS DA SESSÃO  ({len(artifacts)})","",True,True]); owners={}
+        for owner,path,_mtime,_size in artifacts:
+            group=owners.get(owner)
+            if group is None:group=self.artifact_store.append(delivery,["avatar-default-symbolic",owner,"",True,True]); owners[owner]=group
+            self.add_explorer_path(group,path.name,path)
+        repos=self.artifact_store.append(None,["folder-symbolic","WORKTREES GIT DOS AGENTES","",True,True]); seen=set()
+        for entry in self.entries:
+            worktrees=entry.get("worktrees") or []
+            roots=[(item.get("path"),item.get("branch")) for item in worktrees] or [(folder,"") for folder in entry.get("folders") or []]
+            for raw,branch in roots:
+                if not raw or (entry["id"],raw) in seen:continue
+                seen.add((entry["id"],raw)); label=f"{entry.get('name','Agente')}  ·  {Path(raw).name}"+(f"  [{branch}]" if branch else "")
+                self.add_explorer_path(repos,label,raw,"folder-symbolic")
+        self.artifact_tree.expand_row(Gtk.TreePath.new_from_indices([0]),False); self.artifact_tree.expand_row(Gtk.TreePath.new_from_indices([1]),False)
+    def expand_artifact_tree(self,_view,tree_iter,_path):
+        if self.artifact_store.get_value(tree_iter,4):return
+        folder=Path(self.artifact_store.get_value(tree_iter,2)); child=self.artifact_store.iter_children(tree_iter)
+        while child:
+            self.artifact_store.remove(child); child=self.artifact_store.iter_children(tree_iter)
+        ignored={".git","node_modules","dist","build",".next","coverage","__pycache__",".cache","vendor"}
+        try:children=sorted((p for p in folder.iterdir() if p.name not in ignored),key=lambda p:(not p.is_dir(),p.name.lower()))
+        except OSError:children=[]
+        for child_path in children[:800]:self.add_explorer_path(tree_iter,child_path.name,child_path)
+        self.artifact_store.set_value(tree_iter,4,True)
+    def activate_artifact_tree(self,_view,tree_path,_column):
+        tree_iter=self.artifact_store.get_iter(tree_path); raw=self.artifact_store.get_value(tree_iter,2)
+        if not raw:return
+        path=Path(raw)
+        if path.is_dir():
+            if self.artifact_tree.row_expanded(tree_path):self.artifact_tree.collapse_row(tree_path)
+            else:self.artifact_tree.expand_row(tree_path,False)
+        else:self.preview_artifact(path)
+    def select_artifact_tree(self,_view):
+        model,tree_iter=self.artifact_tree.get_selection().get_selected()
+        if not tree_iter:return
+        raw=model.get_value(tree_iter,2)
+        if raw and Path(raw).is_file():self.preview_artifact(Path(raw))
+    def preview_artifact(self,path):
+        self.preview_path=path; self.artifact_location.set_text(str(path)); self.artifact_copy.set_sensitive(True); self.artifact_external.set_sensitive(True)
+        extension=path.suffix.lower()
+        if extension in {".png",".jpg",".jpeg",".webp"}:
+            try:
+                pixbuf=GdkPixbuf.Pixbuf.new_from_file(str(path)); width,height=pixbuf.get_width(),pixbuf.get_height(); scale=min(1.0,1100/max(width,1),650/max(height,1))
+                if scale<1:pixbuf=pixbuf.scale_simple(max(1,int(width*scale)),max(1,int(height*scale)),GdkPixbuf.InterpType.BILINEAR)
+                self.preview_image.set_from_pixbuf(pixbuf); self.preview_stack.set_visible_child_name("image"); return
+            except GLib.Error:pass
+        if extension in ARTIFACT_EXTENSIONS|{".py",".js",".jsx",".ts",".tsx",".css",".scss",".sql",".sh",".toml",".ini",".env",".xml"}:
+            try:
+                if path.stat().st_size>2*1024*1024:raise ValueError("Arquivo acima de 2 MB")
+                content=path.read_text(encoding="utf-8",errors="replace"); numbered="\n".join(f"{number:>5} │ {line}" for number,line in enumerate(content.splitlines(),1)); self.preview_text.get_buffer().set_text(numbered); self.preview_stack.set_visible_child_name("text"); return
+            except (OSError,ValueError) as error:self.preview_message.set_text(f"Não foi possível gerar o preview.\n{error}")
+        else:self.preview_message.set_text(f"Preview interno indisponível para {extension or 'este tipo de arquivo'}.\nUse “Abrir externamente”.")
+        self.preview_stack.set_visible_child_name("message")
+    def artifact_tree_drag_data(self,_tree,_context,data,info,_time):
+        model,tree_iter=self.artifact_tree.get_selection().get_selected()
+        if not tree_iter:return
+        raw=model.get_value(tree_iter,2)
+        if raw and Path(raw).is_file():self.artifact_drag_data(None,None,data,info,_time,Path(raw))
     def artifact_session_dir(self):
         return ARTIFACT_BASE/f"{safe_name(self.project.name)}-{self.project.id}"/self.panel_id
     def toggle_artifacts(self,button):
         active=button.get_active(); self.artifact_revealer.set_reveal_child(active)
-        count=len(self.artifact_signature or ()); button.set_label(f"{'▾' if active else '▸'}  ARQUIVOS DA SESSÃO  {count}")
+        button.set_label(f"{'▾' if active else '▸'}  EXPLORADOR  ·  {self.artifact_count} ENTREGAS")
+        if active:
+            height=max(260,min(480,int(self.get_allocated_height()*.42))); self.artifact_explorer.set_size_request(-1,height)
+            GLib.idle_add(lambda:(self.workspace_pane.set_position(max(220,self.workspace_pane.get_allocated_height()-height)),False)[1])
     def open_artifact_folder(self,_button=None):
         folder=self.artifact_session_dir(); folder.mkdir(parents=True,exist_ok=True)
         try:subprocess.Popen(["xdg-open",str(folder)],start_new_session=True)
@@ -946,24 +1038,11 @@ class TerminalPanel(Gtk.Box):
     def apply_artifacts(self,artifacts):
         self.artifact_scanning=False
         if self.closed:return False
-        signature=tuple((str(path),mtime,size,owner) for owner,path,mtime,size in artifacts)
+        workspace_signature=tuple((entry["id"],tuple(entry.get("folders") or ()),tuple((w.get("path"),w.get("branch")) for w in entry.get("worktrees") or ())) for entry in self.entries)
+        signature=(tuple((str(path),mtime,size,owner) for owner,path,mtime,size in artifacts),workspace_signature)
         if signature==self.artifact_signature:return False
         self.artifact_signature=signature
-        for child in self.artifact_list.get_children():self.artifact_list.remove(child)
-        targets=[Gtk.TargetEntry.new("text/uri-list",0,0),Gtk.TargetEntry.new("x-special/gnome-copied-files",0,1),Gtk.TargetEntry.new("text/plain",0,2),Gtk.TargetEntry.new("UTF8_STRING",0,2)]
-        for owner,path,_mtime,size in artifacts[:80]:
-            row=Gtk.EventBox(); row.set_visible_window(False); row.get_style_context().add_class("artifact-file")
-            content=Gtk.Box(spacing=8,margin_start=8,margin_end=8,margin_top=4,margin_bottom=4)
-            icon=Gtk.Image.new_from_icon_name(self.artifact_icon(path),Gtk.IconSize.MENU); icon.get_style_context().add_class("artifact-file-icon")
-            labels=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=0); name=Gtk.Label(label=path.name,xalign=0); name.set_ellipsize(Pango.EllipsizeMode.MIDDLE); name.get_style_context().add_class("artifact-file-name")
-            detail=Gtk.Label(label=f"{owner}  •  {path.suffix.lower().lstrip('.').upper() or 'ARQUIVO'}  •  {size/1024:.1f} KB",xalign=0); detail.set_ellipsize(Pango.EllipsizeMode.END); detail.get_style_context().add_class("artifact-file-detail")
-            labels.pack_start(name,False,False,0); labels.pack_start(detail,False,False,0)
-            drag=Gtk.Image.new_from_icon_name("open-menu-symbolic",Gtk.IconSize.MENU); drag.set_tooltip_text("Arraste esta linha para Slack, navegador ou uma pasta")
-            content.pack_start(icon,False,False,0); content.pack_start(labels,True,True,0); content.pack_end(drag,False,False,0); row.add(content)
-            row.set_tooltip_text(f"{path}\nArraste para enviar • clique duas vezes para abrir")
-            row.drag_source_set(Gdk.ModifierType.BUTTON1_MASK,targets,Gdk.DragAction.COPY); row.connect("drag-data-get",self.artifact_drag_data,path); row.connect("drag-begin",self.artifact_drag_begin,path); row.connect("button-press-event",self.artifact_row_click,path)
-            self.artifact_list.add(row)
-        arrow="▾" if self.artifact_toggle.get_active() else "▸"; self.artifact_toggle.set_label(f"{arrow}  ARQUIVOS DA SESSÃO  {len(artifacts)}"); self.artifact_list.show_all(); return False
+        self.artifact_count=len(artifacts); self.rebuild_artifact_tree(artifacts[:200]); arrow="▾" if self.artifact_toggle.get_active() else "▸"; self.artifact_toggle.set_label(f"{arrow}  EXPLORADOR  ·  {len(artifacts)} ENTREGAS"); self.artifact_explorer.show_all(); return False
     def browser_projectile(self,entry):
         source=entry.get("mascote").widget if entry.get("mascote") else None
         if not source or not source.get_mapped() or not self.browser.target.get_mapped():return

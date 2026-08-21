@@ -274,6 +274,19 @@ window.theme-inferno .workspace-usage-overview { background: rgba(255,106,0,.05)
 .artifact-folder { min-height: 23px; padding: 0 9px; margin: 2px 5px; color: @muted; background: transparent; border: 0; font-size: 9px; }
 .artifact-folder:hover { color: @text; background: rgba(255,255,255,.06); }
 .artifact-list { background: #18181f; border: 0; }
+.artifact-explorer { background: #18181f; border-top: 1px solid rgba(255,255,255,.08); }
+.artifact-toolbar { min-height: 30px; background: #20212a; border-bottom: 1px solid rgba(255,255,255,.08); }
+.artifact-toolbar button { min-height: 22px; padding: 0 8px; color: #b8bac6; background: transparent; border: 1px solid rgba(255,255,255,.10); font-size: 9px; }
+.artifact-toolbar button:hover { color: #fff; background: rgba(255,255,255,.07); }
+.artifact-title { color: #f0f0f3; font-size: 10px; font-weight: bold; letter-spacing: 1px; }
+.artifact-location { color: #767a90; font-size: 9px; }
+.artifact-tree { color: #d8d9df; background: #18181f; font-size: 10px; }
+.artifact-tree row { min-height: 23px; }
+.artifact-tree row:hover { background: rgba(255,255,255,.045); }
+.artifact-tree row:selected { color: #fff; background: rgba(189,147,249,.22); }
+.artifact-preview { background: #1e1f29; border-left: 1px solid rgba(255,255,255,.08); }
+.artifact-code { color: #e6e6eb; background: #1e1f29; font-family: monospace; font-size: 11px; }
+.artifact-empty { color: #686c80; font-size: 10px; }
 .artifact-file { min-height: 38px; color: #d7d8df; background: transparent; border: 0; }
 .artifact-file:hover { color: #fff; background: rgba(189,147,249,.11); }
 .artifact-file-icon { color: #8be9fd; }
@@ -281,10 +294,12 @@ window.theme-inferno .workspace-usage-overview { background: rgba(255,106,0,.05)
 .artifact-file-detail { color: #777b91; font-size: 8px; }
 window.theme-abyss .artifact-shelf { background: #08090d; border-color: rgba(111,125,255,.25); }
 window.theme-abyss .artifact-list, window.theme-abyss .artifact-file { background: #08090d; }
+window.theme-abyss .artifact-explorer, window.theme-abyss .artifact-tree, window.theme-abyss .artifact-code, window.theme-abyss .artifact-preview { background: #08090d; }
 window.theme-abyss .artifact-toggle { color: #9aa8ff; background: #0d0f17; }
 window.theme-abyss .artifact-file:hover { background: rgba(111,125,255,.12); }
 window.theme-inferno .artifact-shelf { background: #050200; border-color: rgba(255,106,0,.26); }
 window.theme-inferno .artifact-list, window.theme-inferno .artifact-file { background: #050200; }
+window.theme-inferno .artifact-explorer, window.theme-inferno .artifact-tree, window.theme-inferno .artifact-code, window.theme-inferno .artifact-preview { background: #050200; }
 window.theme-inferno .artifact-toggle { color: #ff8a00; background: #100600; }
 window.theme-inferno .artifact-toggle:checked, window.theme-inferno .artifact-file:hover { color: #ffd1a3; background: rgba(255,72,0,.14); }
 .usage-windows { color: #bfffea; background: rgba(1, 14, 16, .72); border-left: 3px solid @cyan; border-radius: 6px; padding: 8px 10px; margin-top: 5px; }
