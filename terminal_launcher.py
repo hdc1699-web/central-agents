@@ -752,12 +752,12 @@ class TerminalPanel(Gtk.Box):
         panel_content=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=0,margin=10); panel_content.get_style_context().add_class("panel-content"); panel_content.pack_start(self.split,True,True,0)
         self.artifact_revealer=Gtk.Revealer(); self.artifact_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_UP); self.artifact_revealer.set_transition_duration(140)
         artifact_box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=3); artifact_box.get_style_context().add_class("artifact-shelf")
-        artifact_header=Gtk.Box(spacing=5); self.artifact_toggle=Gtk.ToggleButton(label="📎 Arquivos · 0"); self.artifact_toggle.set_tooltip_text("Entregas e documentos produzidos pelos agentes nesta sessão")
-        self.artifact_toggle.get_style_context().add_class("artifact-toggle"); self.artifact_toggle.connect("toggled",lambda button:self.artifact_revealer.set_reveal_child(button.get_active()))
+        artifact_header=Gtk.Box(spacing=5); self.artifact_toggle=Gtk.ToggleButton(label="▸  ARQUIVOS DA SESSÃO  0"); self.artifact_toggle.set_tooltip_text("Entregas e documentos produzidos pelos agentes nesta sessão")
+        self.artifact_toggle.get_style_context().add_class("artifact-toggle"); self.artifact_toggle.connect("toggled",self.toggle_artifacts)
         artifact_folder=Gtk.Button(label="Abrir pasta"); artifact_folder.set_tooltip_text("Abrir o repositório de arquivos desta sessão"); artifact_folder.get_style_context().add_class("artifact-folder"); artifact_folder.connect("clicked",self.open_artifact_folder)
         artifact_header.pack_start(self.artifact_toggle,True,True,0); artifact_header.pack_end(artifact_folder,False,False,0)
-        self.artifact_flow=Gtk.FlowBox(); self.artifact_flow.set_selection_mode(Gtk.SelectionMode.NONE); self.artifact_flow.set_column_spacing(5); self.artifact_flow.set_row_spacing(4); self.artifact_flow.set_max_children_per_line(12)
-        artifact_scroll=Gtk.ScrolledWindow(); artifact_scroll.set_policy(Gtk.PolicyType.AUTOMATIC,Gtk.PolicyType.NEVER); artifact_scroll.set_size_request(-1,76); artifact_scroll.add(self.artifact_flow)
+        self.artifact_list=Gtk.ListBox(); self.artifact_list.set_selection_mode(Gtk.SelectionMode.NONE); self.artifact_list.get_style_context().add_class("artifact-list")
+        artifact_scroll=Gtk.ScrolledWindow(); artifact_scroll.set_policy(Gtk.PolicyType.NEVER,Gtk.PolicyType.AUTOMATIC); artifact_scroll.set_size_request(-1,168); artifact_scroll.add(self.artifact_list)
         artifact_box.pack_start(artifact_header,False,False,0); self.artifact_revealer.add(artifact_scroll); artifact_box.pack_start(self.artifact_revealer,False,False,0); panel_content.pack_end(artifact_box,False,False,0)
         panel_shell.pack_start(panel_content,True,True,0)
         self.root_overlay=Gtk.Overlay(); self.root_overlay.get_style_context().add_class("panel-root"); self.root_overlay.add(panel_shell)
@@ -858,6 +858,9 @@ class TerminalPanel(Gtk.Box):
         self.browser.hide(); self.browser.set_no_show_all(True); GLib.idle_add(self.reflow_after_resize)
     def artifact_session_dir(self):
         return ARTIFACT_BASE/f"{safe_name(self.project.name)}-{self.project.id}"/self.panel_id
+    def toggle_artifacts(self,button):
+        active=button.get_active(); self.artifact_revealer.set_reveal_child(active)
+        count=len(self.artifact_signature or ()); button.set_label(f"{'▾' if active else '▸'}  ARQUIVOS DA SESSÃO  {count}")
     def open_artifact_folder(self,_button=None):
         folder=self.artifact_session_dir(); folder.mkdir(parents=True,exist_ok=True)
         try:subprocess.Popen(["xdg-open",str(folder)],start_new_session=True)
@@ -865,8 +868,31 @@ class TerminalPanel(Gtk.Box):
     def open_artifact(self,_button,path):
         try:subprocess.Popen(["xdg-open",str(path)],start_new_session=True)
         except OSError as error:print(f"Não foi possível abrir {path}: {error}",file=sys.stderr)
-    def artifact_drag_data(self,_button,_context,data,_info,_time,path):
-        data.set_uris([path.resolve().as_uri()])
+    def artifact_drag_data(self,_row,_context,data,info,_time,path):
+        """Publica o arquivo como arquivo real (URI), com texto apenas como fallback.
+
+        Chromium/Electron (incluindo Slack) negocia text/uri-list; Nautilus também aceita
+        o alvo especial do GNOME. Oferecer os dois evita que o destino receba só o caminho.
+        """
+        uri=path.resolve().as_uri()
+        if info==0:data.set_uris([uri])
+        elif info==1:data.set(data.get_target(),8,("copy\n"+uri+"\n").encode("utf-8"))
+        else:data.set_text(str(path.resolve()),-1)
+    def artifact_drag_begin(self,_row,context,path):
+        Gtk.drag_set_icon_name(context,self.artifact_icon(path),12,12)
+    def artifact_row_click(self,_row,event,path):
+        if event.button==1 and event.type==Gdk.EventType._2BUTTON_PRESS:self.open_artifact(None,path)
+        return False
+    @staticmethod
+    def artifact_icon(path):
+        extension=path.suffix.lower()
+        if extension in {".png",".jpg",".jpeg",".webp",".svg"}:return "image-x-generic-symbolic"
+        if extension==".pdf":return "application-pdf-symbolic"
+        if extension in {".xls",".xlsx",".ods",".csv"}:return "x-office-spreadsheet-symbolic"
+        if extension in {".ppt",".pptx",".odp"}:return "x-office-presentation-symbolic"
+        if extension in {".doc",".docx",".odt"}:return "x-office-document-symbolic"
+        if extension in {".html",".htm",".json",".yaml",".yml"}:return "text-x-script-symbolic"
+        return "text-x-generic-symbolic"
     def discover_artifacts(self):
         """Entrega oficial + documentos alterados no Git, sem varrer node_modules inteiros."""
         found={}
@@ -923,14 +949,21 @@ class TerminalPanel(Gtk.Box):
         signature=tuple((str(path),mtime,size,owner) for owner,path,mtime,size in artifacts)
         if signature==self.artifact_signature:return False
         self.artifact_signature=signature
-        for child in self.artifact_flow.get_children():self.artifact_flow.remove(child)
-        targets=[Gtk.TargetEntry.new("text/uri-list",0,0)]
+        for child in self.artifact_list.get_children():self.artifact_list.remove(child)
+        targets=[Gtk.TargetEntry.new("text/uri-list",0,0),Gtk.TargetEntry.new("x-special/gnome-copied-files",0,1),Gtk.TargetEntry.new("text/plain",0,2),Gtk.TargetEntry.new("UTF8_STRING",0,2)]
         for owner,path,_mtime,size in artifacts[:80]:
-            label=f"{owner} · {path.name}"; button=Gtk.Button(label=label); button.set_tooltip_text(f"{path}\n{size/1024:.1f} KB · clique para abrir ou arraste para uma pasta")
-            button.get_style_context().add_class("artifact-file"); button.connect("clicked",self.open_artifact,path)
-            button.drag_source_set(Gdk.ModifierType.BUTTON1_MASK,targets,Gdk.DragAction.COPY); button.connect("drag-data-get",self.artifact_drag_data,path)
-            self.artifact_flow.add(button)
-        self.artifact_toggle.set_label(f"📎 Arquivos · {len(artifacts)}"); self.artifact_flow.show_all(); return False
+            row=Gtk.EventBox(); row.set_visible_window(False); row.get_style_context().add_class("artifact-file")
+            content=Gtk.Box(spacing=8,margin_start=8,margin_end=8,margin_top=4,margin_bottom=4)
+            icon=Gtk.Image.new_from_icon_name(self.artifact_icon(path),Gtk.IconSize.MENU); icon.get_style_context().add_class("artifact-file-icon")
+            labels=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=0); name=Gtk.Label(label=path.name,xalign=0); name.set_ellipsize(Pango.EllipsizeMode.MIDDLE); name.get_style_context().add_class("artifact-file-name")
+            detail=Gtk.Label(label=f"{owner}  •  {path.suffix.lower().lstrip('.').upper() or 'ARQUIVO'}  •  {size/1024:.1f} KB",xalign=0); detail.set_ellipsize(Pango.EllipsizeMode.END); detail.get_style_context().add_class("artifact-file-detail")
+            labels.pack_start(name,False,False,0); labels.pack_start(detail,False,False,0)
+            drag=Gtk.Image.new_from_icon_name("open-menu-symbolic",Gtk.IconSize.MENU); drag.set_tooltip_text("Arraste esta linha para Slack, navegador ou uma pasta")
+            content.pack_start(icon,False,False,0); content.pack_start(labels,True,True,0); content.pack_end(drag,False,False,0); row.add(content)
+            row.set_tooltip_text(f"{path}\nArraste para enviar • clique duas vezes para abrir")
+            row.drag_source_set(Gdk.ModifierType.BUTTON1_MASK,targets,Gdk.DragAction.COPY); row.connect("drag-data-get",self.artifact_drag_data,path); row.connect("drag-begin",self.artifact_drag_begin,path); row.connect("button-press-event",self.artifact_row_click,path)
+            self.artifact_list.add(row)
+        arrow="▾" if self.artifact_toggle.get_active() else "▸"; self.artifact_toggle.set_label(f"{arrow}  ARQUIVOS DA SESSÃO  {len(artifacts)}"); self.artifact_list.show_all(); return False
     def browser_projectile(self,entry):
         source=entry.get("mascote").widget if entry.get("mascote") else None
         if not source or not source.get_mapped() or not self.browser.target.get_mapped():return

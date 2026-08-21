@@ -163,14 +163,18 @@ arquivos ainda não commitados e arquivos presentes nos commits feitos durante a
 sessão. Relatórios, PDFs, documentos Office, planilhas, apresentações, imagens,
 HTML e arquivos de texto são reconhecidos.
 
+A gaveta usa uma lista compacta no estilo do Explorer do VS Code. A linha
+inteira representa o arquivo e pode ser arrastada para uma pasta, navegador ou
+Slack. O sistema publica o arquivo real, não apenas o texto do caminho.
+
 Cada agente também recebe a variável `CENTRAL_AGENTS_OUTPUT_DIR` e uma instrução
 para copiar entregas destinadas ao usuário para a pasta oficial da sessão em
 `~/.local/share/central-agentes/arquivos/`. Código-fonte permanece na worktree.
 
-- Clique em um arquivo para abri-lo no aplicativo padrão.
+- Dê clique duplo em um arquivo para abri-lo no aplicativo padrão.
 - Use **Abrir pasta** para acessar o repositório da sessão no gerenciador de
   arquivos.
-- Arraste um item da gaveta para uma pasta do Nautilus para copiá-lo.
+- Arraste um item da gaveta para o Nautilus, navegador ou Slack.
 
 ## Navegador embutido
 
