@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import hashlib, json, math, os, re, shlex, signal, socket, subprocess, sys, threading, time, traceback, unicodedata, uuid
 from datetime import datetime, timezone
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from pathlib import Path
 import gi
 gi.require_version("Gdk", "3.0"); gi.require_version("GdkPixbuf", "2.0"); gi.require_version("Gtk", "3.0"); gi.require_version("Vte", "2.91")
 gi.require_version("WebKit2","4.1")
 from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango, Vte, WebKit2
+from central_agents.models import Profile, Project
 import mascote
 import skin_store
 import persona_store
@@ -115,20 +116,6 @@ def infer_persona(role):
     if any(x in text for x in ("devops", "sre", "infra", "operador")):return "devops"
     if any(x in text for x in ("engenheir", "full", "backend", "frontend", "executor", "developer")):return "full-stack"
     return "none"
-
-@dataclass
-class Profile:
-    name: str
-    agent: str
-    config_dir: str
-    default_model: str = ""
-    subagent_model: str = ""
-
-@dataclass
-class Project:
-    id: str
-    name: str
-    folders: list[str]
 
 def defaults():
     return [Profile("Claude principal", "claude", str(AGENT_HOME_DIRS["claude"])),
