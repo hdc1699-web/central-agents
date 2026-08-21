@@ -136,7 +136,7 @@ def defaults():
 
 def load_profiles():
     try:
-        profiles=[Profile(**x) for x in json.loads(PROFILES_FILE.read_text())]; changed=False
+        profiles=[Profile(**x) for x in json.loads(PROFILES_FILE.read_text(encoding="utf-8"))]; changed=False
         for profile in profiles:
             # Incidente 18/08/2026: config_dir relativo ou fora de ACCOUNT_BASE fez o Claude Code gravar .credentials.json dentro do repositório aberto.
             safe=account_dir(profile)
@@ -147,18 +147,18 @@ def load_profiles():
         data = defaults(); save_profiles(data); return data
 
 def save_profiles(profiles):
-    PROFILES_FILE.write_text(json.dumps([asdict(p) for p in profiles], indent=2, ensure_ascii=False))
+    PROFILES_FILE.write_text(json.dumps([asdict(p) for p in profiles], indent=2, ensure_ascii=False), encoding="utf-8")
 
 def load_state():
     try:
-        raw=json.loads(STATE_FILE.read_text()); projects=[Project(**p) for p in raw.get("projects",[])]
+        raw=json.loads(STATE_FILE.read_text(encoding="utf-8")); projects=[Project(**p) for p in raw.get("projects",[])]
         return projects,raw.get("last_project"),raw.get("grid_agents",[]),raw.get("orchestration",{})
     except (OSError,ValueError,TypeError):
         project=Project(uuid.uuid4().hex[:8],"Projeto atual",[str(Path.cwd())]); return [project],project.id,[],{}
 
 def save_state(projects,last_project,grid_agents,orchestration=None):
     STATE_FILE.write_text(json.dumps({"projects":[asdict(p) for p in projects],"last_project":last_project,"grid_agents":grid_agents,
-                                      "orchestration":orchestration or {}},indent=2,ensure_ascii=False))
+                                      "orchestration":orchestration or {}},indent=2,ensure_ascii=False), encoding="utf-8")
 
 def load_kanban():
     try:
