@@ -11,6 +11,7 @@ gi.require_version("Gdk", "3.0"); gi.require_version("GdkPixbuf", "2.0"); gi.req
 gi.require_version("WebKit2","4.1")
 from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango, Vte, WebKit2
 from central_agents.models import Profile, Project
+from central_agents.paths import existing_config_file, user_config_dir
 import mascote
 import skin_store
 import persona_store
@@ -28,8 +29,11 @@ def recv_all(connection, limite=8*1024*1024):
     return b"".join(pedacos)
 
 APP_DIR = Path(__file__).resolve().parent
-PROFILES_FILE = APP_DIR / "perfis.json"
-STATE_FILE = APP_DIR / "estado.json"
+USER_CONFIG_DIR = user_config_dir()
+PROFILES_FILE = USER_CONFIG_DIR / "perfis.json"
+STATE_FILE = USER_CONFIG_DIR / "estado.json"
+LEGACY_PROFILES_FILE = APP_DIR / "perfis.json"
+LEGACY_STATE_FILE = APP_DIR / "estado.json"
 MASCOT_STATE_FILE = Path.home()/".local/state/central-agentes/mascotes.json"
 FLOATING_MASCOTS = APP_DIR/"mascotes_flutuantes.py"
 CLAUDE_STABLE = Path.home()/".local/share/central-agentes/claude-runtime/node_modules/.bin/claude"
@@ -123,27 +127,33 @@ def defaults():
 
 def load_profiles():
     try:
-        profiles=[Profile(**x) for x in json.loads(PROFILES_FILE.read_text(encoding="utf-8"))]; changed=False
+        source=existing_config_file(PROFILES_FILE,LEGACY_PROFILES_FILE)
+        profiles=[Profile(**x) for x in json.loads(source.read_text(encoding="utf-8"))]; changed=False
         for profile in profiles:
             # Incidente 18/08/2026: config_dir relativo ou fora de ACCOUNT_BASE fez o Claude Code gravar .credentials.json dentro do repositório aberto.
             safe=account_dir(profile)
             if safe!=profile.config_dir:profile.config_dir=safe; changed=True
-        if changed:save_profiles(profiles)
+        if changed or source!=PROFILES_FILE:save_profiles(profiles)
         return profiles
     except (OSError, ValueError, TypeError):
         data = defaults(); save_profiles(data); return data
 
 def save_profiles(profiles):
+    PROFILES_FILE.parent.mkdir(parents=True,exist_ok=True)
     PROFILES_FILE.write_text(json.dumps([asdict(p) for p in profiles], indent=2, ensure_ascii=False), encoding="utf-8")
 
 def load_state():
     try:
-        raw=json.loads(STATE_FILE.read_text(encoding="utf-8")); projects=[Project(**p) for p in raw.get("projects",[])]
-        return projects,raw.get("last_project"),raw.get("grid_agents",[]),raw.get("orchestration",{})
+        source=existing_config_file(STATE_FILE,LEGACY_STATE_FILE)
+        raw=json.loads(source.read_text(encoding="utf-8")); projects=[Project(**p) for p in raw.get("projects",[])]
+        result=(projects,raw.get("last_project"),raw.get("grid_agents",[]),raw.get("orchestration",{}))
+        if source!=STATE_FILE:save_state(*result)
+        return result
     except (OSError,ValueError,TypeError):
         project=Project(uuid.uuid4().hex[:8],"Projeto atual",[str(Path.cwd())]); return [project],project.id,[],{}
 
 def save_state(projects,last_project,grid_agents,orchestration=None):
+    STATE_FILE.parent.mkdir(parents=True,exist_ok=True)
     STATE_FILE.write_text(json.dumps({"projects":[asdict(p) for p in projects],"last_project":last_project,"grid_agents":grid_agents,
                                       "orchestration":orchestration or {}},indent=2,ensure_ascii=False), encoding="utf-8")
 
