@@ -265,6 +265,9 @@ window.floating-mascots {
 .resume-mission { color: #ffcf45; background: rgba(255, 207, 69, .06); border: 1px solid rgba(255, 207, 69, .24); border-radius: 9px; padding: 7px 10px; }
 .resume-mission check:checked { background: #ffcf45; color: #071011; }
 .usage-overview { color: @text; background: linear-gradient(90deg, rgba(0, 207, 238, .12), rgba(0, 245, 154, .07)); border: 1px solid rgba(0, 207, 238, .32); border-radius: 11px; padding: 12px 14px; }
+.workspace-usage-overview { color: @text; background: rgba(189,147,249,.07); border: 1px solid rgba(189,147,249,.30); border-left: 3px solid #bd93f9; border-radius: 10px; padding: 11px 14px; }
+window.theme-abyss .workspace-usage-overview { background: rgba(111,125,255,.06); border-color: rgba(111,125,255,.28); border-left-color: #6f7dff; }
+window.theme-inferno .workspace-usage-overview { background: rgba(255,106,0,.05); border-color: rgba(255,106,0,.25); border-left-color: #ff6a00; }
 .usage-windows { color: #bfffea; background: rgba(1, 14, 16, .72); border-left: 3px solid @cyan; border-radius: 6px; padding: 8px 10px; margin-top: 5px; }
 levelbar trough { min-height: 5px; background: rgba(24, 51, 50, .8); border-radius: 5px; }
 levelbar block.filled { background: linear-gradient(90deg, @cyan, @green); border-color: @green; }

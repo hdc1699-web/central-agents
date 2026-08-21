@@ -23,6 +23,15 @@ uma textura de teias digitais em bits. O tema fica em `theme.css` e o fundo em
   de leitura de cache. Os números vêm dos logs locais e são marcados separadamente
   da cota Pro/Max, cujo percentual não possui API pública oficial da Anthropic.
 - O painel atualiza automaticamente a cada 10 segundos.
+- A Central também mantém um histórico independente por Ambiente em
+  `~/.local/share/central-agentes/consumo-workspaces.json`. Cada execução é
+  identificada por provedor, conta e worktree para que retomar a mesma missão
+  não conte os tokens novamente. O resumo mostra total acumulado, registros dos
+  últimos 7 dias, papéis/agentes e modelos que mais consumiram.
+- As amostras são gravadas no máximo uma vez por minuto durante atividade e a
+  cada 15 minutos sem mudança, evitando crescimento desnecessário do arquivo.
+  São métricas locais: Claude e Codex são contabilizados pelos logs; Gemini/
+  Antigravity continuará sem tokens até o CLI oferecer esse dado localmente.
 - Contas podem ser conectadas, editadas e removidas na tela inicial.
 - Cada conta guarda um modelo padrão e um modelo padrão para subordinados,
   escolhidos em listas compatíveis com Claude ou Codex.

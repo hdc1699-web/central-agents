@@ -45,6 +45,7 @@ BROWSER_SHOT_DIR = Path.home()/".local/share/central-agentes/browser-shots"
 ENV_CONTEXT_BASE = Path.home()/".local/share/central-agentes/contextos"
 RESUME_BASE = Path.home()/".local/share/central-agentes/retomadas"
 KANBAN_FILE = Path.home()/".local/share/central-agentes/kanban.json"
+WORKSPACE_USAGE_FILE = Path.home()/".local/share/central-agentes/consumo-workspaces.json"
 KANBAN_STAGES = (("backlog","BACKLOG"),("ready","PRONTO"),("doing","EM ANDAMENTO"),
                  ("review","REVISÃO"),("done","CONCLUÍDO"))
 ESPERA_DIGITACAO = 0.30       # s entre tentativas de entregar num quadrante sendo digitado
@@ -54,6 +55,7 @@ CONTROL_COMMAND = str(Path.home() / ".local/bin/central-agentes")
 MAX_AGENTS_PER_PANEL = 24
 LOCK_CONTEXT = threading.Lock()
 LOCK_WORKTREE = threading.Lock()   # git worktree add concorrente no mesmo repo colide no index.lock
+LOCK_WORKSPACE_USAGE = threading.RLock()
 MODEL_OPTIONS = {
     "claude": [
         ("", "Padrão automático"), ("opus", "Claude Opus"),
@@ -404,6 +406,60 @@ def normalize(text):
 
 def safe_name(text):
     return re.sub(r"[^a-zA-Z0-9_-]+","-",text).strip("-")[:40] or "repo"
+
+def _load_workspace_usage_unlocked():
+    try:
+        data=json.loads(WORKSPACE_USAGE_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data,dict) and isinstance(data.get("workspaces"),dict) else {"version":1,"workspaces":{}}
+    except (OSError,ValueError,TypeError):return {"version":1,"workspaces":{}}
+
+def load_workspace_usage():
+    with LOCK_WORKSPACE_USAGE:return _load_workspace_usage_unlocked()
+
+def record_workspace_usage(targets,results,now=None):
+    """Persiste o maior total observado por conta+worktree e amostras esparsas.
+
+    O ID visual muda ao retomar uma grade; a chave estável evita somar novamente o
+    histórico da mesma pasta. Amostras são limitadas e gravadas no máximo uma vez
+    por minuto durante consumo, ou a cada 15 minutos quando não há mudança.
+    """
+    now=float(now or time.time()); changed=False
+    with LOCK_WORKSPACE_USAGE:
+        data=_load_workspace_usage_unlocked(); workspaces=data.setdefault("workspaces",{})
+        for target in targets:
+            tokens=max(0,int((results.get(target["id"]) or (0,""))[0] or 0))
+            stable="\0".join((target["agent"],str(target["config"]),str(Path(target["cwd"]).resolve())))
+            record_id=hashlib.sha256(stable.encode()).hexdigest()[:20]
+            workspace=workspaces.setdefault(target["project_id"],{"name":target["project_name"],"folders":target["project_folders"],"records":{},"created_at":now})
+            workspace.update(name=target["project_name"],folders=target["project_folders"],updated_at=now)
+            records=workspace.setdefault("records",{}); record=records.get(record_id)
+            if record is None:
+                record={"id":record_id,"agent":target["agent"],"account":target["account"],"model":target["model"],"name":target["name"],"role":target["role"],
+                        "cwd":target["cwd"],"first_seen":now,"last_seen":now,"tokens":0,"samples":[]}
+                records[record_id]=record; changed=True
+            record.update(agent=target["agent"],account=target["account"],model=target["model"],name=target["name"],role=target["role"],cwd=target["cwd"],last_seen=now)
+            previous=max(0,int(record.get("tokens",0) or 0)); current=max(previous,tokens)
+            samples=record.setdefault("samples",[]); last_at=float(samples[-1]["at"] if samples else 0); last_sample_tokens=int(samples[-1]["tokens"] if samples else 0)
+            if not samples or (current>last_sample_tokens and now-last_at>=60) or now-last_at>=900:
+                samples.append({"at":now,"tokens":current,"delta":max(0,current-last_sample_tokens)}); del samples[:-500]
+                record["tokens"]=current; changed=True
+        if changed:
+            WORKSPACE_USAGE_FILE.parent.mkdir(parents=True,exist_ok=True); temporary=WORKSPACE_USAGE_FILE.with_suffix(".tmp")
+            temporary.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding="utf-8"); os.replace(temporary,WORKSPACE_USAGE_FILE)
+    return data
+
+def workspace_usage_summary(data,now=None):
+    now=float(now or time.time()); summaries=[]
+    for workspace_id,workspace in (data.get("workspaces") or {}).items():
+        records=list((workspace.get("records") or {}).values()); total=sum(int(r.get("tokens",0) or 0) for r in records)
+        recent=sum(int(s.get("delta",0) or 0) for r in records for s in r.get("samples",[]) if float(s.get("at",0) or 0)>=now-7*86400)
+        by_role={}; by_model={}
+        for record in records:
+            role=record.get("name") or record.get("role") or "Agente"; model=record.get("model") or "automático"; tokens=int(record.get("tokens",0) or 0)
+            by_role[role]=by_role.get(role,0)+tokens; by_model[model]=by_model.get(model,0)+tokens
+        summaries.append({"id":workspace_id,"name":workspace.get("name",workspace_id),"total":total,"recent":recent,"sessions":len(records),
+                          "roles":sorted(by_role.items(),key=lambda item:item[1],reverse=True),"models":sorted(by_model.items(),key=lambda item:item[1],reverse=True)})
+    return sorted(summaries,key=lambda item:item["total"],reverse=True)
 
 def default_account_dir(agent,name):
     """Caminho canônico da conta dentro de ACCOUNT_BASE (mesmo slug do diálogo de conta)."""
@@ -1618,15 +1674,19 @@ class MainWindow(Gtk.Window):
         """Le o consumo de cada agente numa thread: o parse dos jsonl (medido em ~200 ms com
         historico grande) travava a janela se rodasse no laço principal."""
         if self.tokens_running: return self.control_running
-        alvos=[(entry["id"],entry["profile"].agent,account_dir(entry["profile"]),
-                (entry.get("folders") or [str(panel.directory)])[0])
+        alvos=[{"id":entry["id"],"agent":entry["profile"].agent,"config":str(account_dir(entry["profile"])),
+                "cwd":(entry.get("folders") or [str(panel.directory)])[0],"account":entry["profile"].name,
+                "model":entry.get("model") or entry["profile"].default_model or "automático",
+                "name":entry.get("name") or entry["profile"].name,"role":entry.get("role") or "Agente geral",
+                "project_id":panel.project.id,"project_name":panel.project.name,"project_folders":list(panel.project.folders)}
                for panel in list(self.panels) for entry in panel.entries]
         if not alvos:
             self.agent_tokens={}; return self.control_running
         self.tokens_running=True
         def trabalhar():
             resultado={}; indices={}
-            for agent_id,agent,config,cwd in alvos:
+            for target in alvos:
+                agent_id,agent,config,cwd=target["id"],target["agent"],target["config"],target["cwd"]
                 try:
                     if agent=="claude": resultado[agent_id]=claude_agent_usage(config,cwd)
                     elif agent=="codex":
@@ -1634,8 +1694,10 @@ class MainWindow(Gtk.Window):
                         resultado[agent_id]=indices[config].get(str(Path(cwd)),(0,"nenhuma sessão local ainda"))
                     else: resultado[agent_id]=(0,"este agente não grava consumo local")
                 except (OSError,ValueError) as erro: resultado[agent_id]=(0,f"falha ao ler: {erro}")
+            try:record_workspace_usage(alvos,resultado)
+            except OSError as erro:print(f"Falha ao salvar histórico de tokens: {erro}",file=sys.stderr)
             def aplicar():
-                self.agent_tokens=resultado; self.tokens_running=False; return False
+                self.agent_tokens=resultado; self.tokens_running=False; self.refresh_workspace_usage_view(); return False
             GLib.idle_add(aplicar)
         threading.Thread(target=trabalhar,daemon=True).start()
         return self.control_running
@@ -2036,11 +2098,25 @@ class MainWindow(Gtk.Window):
         self.persist_state(); self.session_list.show_all()
     def accounts_page(self):
         page=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=12,margin=18); page.get_style_context().add_class("page-surface"); bar=Gtk.Box(spacing=8); bar.get_style_context().add_class("section-toolbar")
-        add=Gtk.Button(label="Adicionar conta"); add.connect("clicked",self.add_profile); refresh=Gtk.Button(label="Atualizar consumo"); refresh.connect("clicked",lambda _b:self.refresh_usage())
+        add=Gtk.Button(label="Adicionar conta"); add.connect("clicked",self.add_profile); refresh=Gtk.Button(label="Atualizar consumo"); refresh.connect("clicked",lambda _b:(self.refresh_usage(),self.refresh_agent_tokens()))
         bar.pack_start(add,False,False,0); bar.pack_start(refresh,False,False,0); page.pack_start(bar,False,False,0)
+        self.workspace_usage_overview=Gtk.Label(xalign=0); self.workspace_usage_overview.set_line_wrap(True); self.workspace_usage_overview.set_selectable(True); self.workspace_usage_overview.get_style_context().add_class("workspace-usage-overview"); page.pack_start(self.workspace_usage_overview,False,False,0)
         self.claude_overview=Gtk.Label(xalign=0); self.claude_overview.set_line_wrap(True); self.claude_overview.get_style_context().add_class("usage-overview"); page.pack_start(self.claude_overview,False,False,0)
         self.usage_list=Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE); scroll=Gtk.ScrolledWindow(); scroll.add(self.usage_list); page.pack_start(scroll,True,True,0)
-        self.refresh_usage(); return page
+        self.refresh_workspace_usage_view(); self.refresh_usage(); return page
+    def refresh_workspace_usage_view(self):
+        if not hasattr(self,"workspace_usage_overview"):return
+        summaries=workspace_usage_summary(load_workspace_usage())
+        if not summaries:
+            self.workspace_usage_overview.set_markup("<b>CONSUMO POR AMBIENTE</b>\n<span size='small'>O histórico começará quando uma grade registrar sua primeira chamada.</span>")
+            return
+        lines=["<b>CONSUMO POR AMBIENTE // HISTÓRICO LOCAL</b>"]
+        for item in summaries[:8]:
+            roles=" · ".join(f"{name}: {short_num(tokens)}" for name,tokens in item["roles"][:3]) or "sem agentes contabilizados"
+            models=" · ".join(f"{name}: {short_num(tokens)}" for name,tokens in item["models"][:2])
+            lines.append(f"<b>{GLib.markup_escape_text(item['name'])}</b>  {short_num(item['total'])} tokens acumulados · {short_num(item['recent'])} registrados em 7 dias · {item['sessions']} execução(ões)")
+            lines.append(f"<span size='small'>Maiores consumos: {GLib.markup_escape_text(roles)}"+(f"   |   Modelos: {GLib.markup_escape_text(models)}" if models else "")+"</span>")
+        self.workspace_usage_overview.set_markup("\n".join(lines)); self.workspace_usage_overview.set_tooltip_text(f"Histórico salvo em {WORKSPACE_USAGE_FILE}")
     def reload_projects(self):
         if not hasattr(self,"project_combo"):return
         self.project_combo.remove_all()
