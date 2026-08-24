@@ -198,6 +198,15 @@ mesma janela, à direita, e o divisor pode ser arrastado; a grade se reorganiza 
 espaço restante. Antes de cada ação, o mascote responsável lança uma pedra,
 tomate ou patinho em direção à aba.
 
+O usuário também pode abrir o painel pelo botão permanente **Aplicações** no
+rodapé da grade. O painel oferece voltar, avançar, recarregar, URL manual e
+abertura no navegador do sistema.
+
+A Central procura, a cada poucos segundos, servidores TCP iniciados dentro das
+worktrees da sessão. O seletor **Aplicações em execução** mostra o nome obtido do
+`package.json`, a porta e o agente responsável, permitindo alternar rapidamente
+entre vários fronts. Processos fora das pastas dos agentes não são exibidos.
+
 ```bash
 central-agentes browser open http://localhost:3000
 central-agentes browser snapshot

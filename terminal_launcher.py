@@ -622,22 +622,45 @@ def set_frame_label(frame,text):
     label.set_text(text); label.set_tooltip_text(text)
 
 class BrowserPane(Gtk.Box):
-    """WebKit visível controlado pelos agentes através do socket local da Central."""
-    def __init__(self,on_close):
+    """WebKit compartilhado: controle manual do usuário e automação dos agentes."""
+    def __init__(self,on_close,on_refresh=None):
         super().__init__(orientation=Gtk.Orientation.VERTICAL,spacing=0); self.get_style_context().add_class("browser-pane")
-        bar=Gtk.Box(spacing=5,margin=5); self.target=Gtk.Label(label="◉ WEB LAB"); self.target.get_style_context().add_class("browser-title")
-        self.actor=Gtk.Label(label="aguardando agente",xalign=0); self.url=Gtk.Entry(); self.url.set_placeholder_text("http://localhost:3000")
-        go=Gtk.Button(label="IR"); close=Gtk.Button(label="×"); close.connect("clicked",lambda *_:on_close()); go.connect("clicked",lambda *_:self.open_url(self.url.get_text()))
+        self.on_refresh=on_refresh; self.updating_apps=False; self.apps=[]
+        appbar=Gtk.Box(spacing=5,margin_start=5,margin_end=5,margin_top=5); appbar.get_style_context().add_class("browser-appbar")
+        self.target=Gtk.Label(label="◉ APLICAÇÕES"); self.target.get_style_context().add_class("browser-title")
+        self.apps_combo=Gtk.ComboBoxText(); self.apps_combo.append("","Nenhuma aplicação detectada"); self.apps_combo.set_active(0); self.apps_combo.set_hexpand(True); self.apps_combo.connect("changed",self.application_changed)
+        refresh=Gtk.Button(label="↻ Detectar"); refresh.set_tooltip_text("Procurar servidores iniciados pelos agentes"); refresh.connect("clicked",lambda *_:self.on_refresh() if self.on_refresh else None)
+        close=Gtk.Button(label="×"); close.set_tooltip_text("Fechar painel de aplicações"); close.connect("clicked",lambda *_:on_close())
+        appbar.pack_start(self.target,False,False,4); appbar.pack_start(self.apps_combo,True,True,0); appbar.pack_end(close,False,False,0); appbar.pack_end(refresh,False,False,0)
+        bar=Gtk.Box(spacing=4,margin_start=5,margin_end=5,margin_top=4,margin_bottom=5); self.actor=Gtk.Label(label="controle manual",xalign=0); self.url=Gtk.Entry(); self.url.set_placeholder_text("Digite uma URL, por exemplo localhost:3000")
+        back=Gtk.Button(label="‹"); forward=Gtk.Button(label="›"); reload_button=Gtk.Button(label="↻"); external=Gtk.Button(label="↗"); go=Gtk.Button(label="IR")
+        back.set_tooltip_text("Voltar"); forward.set_tooltip_text("Avançar"); reload_button.set_tooltip_text("Recarregar"); external.set_tooltip_text("Abrir no navegador do sistema")
+        back.connect("clicked",lambda *_:self.web.go_back() if self.web.can_go_back() else None); forward.connect("clicked",lambda *_:self.web.go_forward() if self.web.can_go_forward() else None); reload_button.connect("clicked",lambda *_:self.web.reload()); external.connect("clicked",self.open_external); go.connect("clicked",lambda *_:self.open_url(self.url.get_text()))
         self.url.connect("activate",lambda *_:self.open_url(self.url.get_text()))
-        bar.pack_start(self.target,False,False,4); bar.pack_start(self.actor,False,False,5); bar.pack_start(self.url,True,True,0); bar.pack_end(close,False,False,0); bar.pack_end(go,False,False,0)
+        bar.pack_start(back,False,False,0); bar.pack_start(forward,False,False,0); bar.pack_start(reload_button,False,False,0); bar.pack_start(self.url,True,True,0); bar.pack_start(go,False,False,0); bar.pack_start(external,False,False,0); bar.pack_end(self.actor,False,False,5)
         self.web=WebKit2.WebView(); self.web.set_hexpand(True); self.web.set_vexpand(True)
         settings=self.web.get_settings(); settings.set_enable_developer_extras(True)
         self.web.connect("notify::uri",lambda view,_p:self.url.set_text(view.get_uri() or ""))
-        self.pack_start(bar,False,False,0); self.pack_start(self.web,True,True,0)
+        self.pack_start(appbar,False,False,0); self.pack_start(bar,False,False,0); self.pack_start(self.web,True,True,0)
+    def set_apps(self,apps):
+        current=self.apps_combo.get_active_id(); self.updating_apps=True; self.apps=list(apps); self.apps_combo.remove_all()
+        if apps:
+            for app in apps:self.apps_combo.append(app["url"],app["label"])
+            self.apps_combo.set_active_id(current if any(app["url"]==current for app in apps) else apps[0]["url"])
+        else:self.apps_combo.append("","Nenhuma aplicação detectada"); self.apps_combo.set_active(0)
+        self.updating_apps=False
+    def application_changed(self,combo):
+        url=combo.get_active_id()
+        if not self.updating_apps and url:self.actor.set_text("selecionada por você"); self.open_url(url)
     def open_url(self,url):
         url=(url or "about:blank").strip()
         if "://" not in url and not url.startswith("about:"):url="http://"+url
         self.web.load_uri(url)
+    def open_external(self,_button):
+        url=self.web.get_uri() or self.url.get_text()
+        if url:
+            try:subprocess.Popen(["xdg-open",url],start_new_session=True)
+            except OSError as error:print(f"Não foi possível abrir {url}: {error}",file=sys.stderr)
     def javascript(self,script,callback):
         def finished(view,result,_data=None):
             try:callback({"ok":True,"result":view.evaluate_javascript_finish(result).to_string()})
@@ -749,7 +772,7 @@ class TerminalPanel(Gtk.Box):
         self.grid = Gtk.Box(); self.grid.set_hexpand(True); self.grid.set_vexpand(True)
         self.layout_tree=None; self.pane_ratios={}; self.current_columns=0; self.current_layout_signature=None; self.featured_agent_id=None; self.reflow_pending=None
         self.overlay_grade=Gtk.Overlay(); self.overlay_grade.add(self.grid)
-        self.browser=BrowserPane(self.hide_browser); self.browser.set_no_show_all(True); self.browser.hide()
+        self.browser=BrowserPane(self.hide_browser,self.refresh_running_apps); self.browser.set_no_show_all(True); self.browser.hide()
         self.split=Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL); self.split.pack1(self.overlay_grade,True,False); self.split.pack2(self.browser,True,False)
         panel_shell=Gtk.Box(); panel_shell.get_style_context().add_class("panel-shell")
         panel_content=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=0,margin=10); panel_content.get_style_context().add_class("panel-content")
@@ -758,7 +781,8 @@ class TerminalPanel(Gtk.Box):
         artifact_header=Gtk.Box(spacing=5); self.artifact_toggle=Gtk.ToggleButton(label="▸  ARQUIVOS DA SESSÃO  0"); self.artifact_toggle.set_tooltip_text("Entregas e documentos produzidos pelos agentes nesta sessão")
         self.artifact_toggle.get_style_context().add_class("artifact-toggle"); self.artifact_toggle.connect("toggled",self.toggle_artifacts)
         artifact_folder=Gtk.Button(label="Abrir pasta"); artifact_folder.set_tooltip_text("Abrir o repositório de arquivos desta sessão"); artifact_folder.get_style_context().add_class("artifact-folder"); artifact_folder.connect("clicked",self.open_artifact_folder)
-        artifact_header.pack_start(self.artifact_toggle,True,True,0); artifact_header.pack_end(artifact_folder,False,False,0)
+        self.apps_button=Gtk.Button(label="◉ Aplicações · 0"); self.apps_button.set_tooltip_text("Abrir navegador e alternar entre aplicações executadas pelos agentes"); self.apps_button.get_style_context().add_class("apps-button"); self.apps_button.connect("clicked",self.open_apps_panel)
+        artifact_header.pack_start(self.artifact_toggle,True,True,0); artifact_header.pack_end(artifact_folder,False,False,0); artifact_header.pack_end(self.apps_button,False,False,0)
         self.build_artifact_explorer(); self.artifact_revealer.add(self.artifact_explorer)
         self.workspace_pane=Gtk.Paned(orientation=Gtk.Orientation.VERTICAL); self.workspace_pane.pack1(self.split,True,False); self.workspace_pane.pack2(self.artifact_revealer,False,False)
         artifact_box.pack_start(artifact_header,False,False,0); panel_content.pack_start(self.workspace_pane,True,True,0); panel_content.pack_end(artifact_box,False,False,0)
@@ -794,7 +818,7 @@ class TerminalPanel(Gtk.Box):
         self.connect("destroy",self.panel_destroyed)
         GLib.timeout_add_seconds(15,self.update_cycle_status)
         GLib.timeout_add_seconds(120,self.autosave_resume)
-        self.artifact_signature=None; self.artifact_count=0; self.artifact_scanning=False; GLib.timeout_add_seconds(5,self.refresh_artifacts); GLib.idle_add(self.refresh_artifacts)
+        self.artifact_signature=None; self.artifact_count=0; self.artifact_scanning=False; self.apps_scanning=False; self.running_apps=[]; GLib.timeout_add_seconds(5,self.refresh_artifacts); GLib.idle_add(self.refresh_artifacts); GLib.timeout_add_seconds(8,self.refresh_running_apps); GLib.idle_add(self.refresh_running_apps)
         self.apply_theme(self.orchestration.get("theme","dracula"))
         embedded_host.attach_panel(self)
     def panel_visible(self):
@@ -853,10 +877,71 @@ class TerminalPanel(Gtk.Box):
         for controlador in self.controladores:
             # no_show_all evita que o show_all() de um subordinado novo reacenda mascotes desligados
             controlador.widget.set_no_show_all(not mostrar); controlador.widget.set_visible(mostrar)
-    def show_browser(self,actor):
-        self.browser.set_no_show_all(False); self.browser.show_all(); self.browser.actor.set_text(f"por {actor['name']}")
+    def show_browser(self,actor=None):
+        self.browser.set_no_show_all(False); self.browser.show_all(); self.browser.actor.set_text(f"por {actor['name']}" if actor else "controle manual")
         def arrange():self.split.set_position(max(430,int(self.get_allocated_width()*.62))); self.reflow(); return False
         GLib.idle_add(arrange)
+    def open_apps_panel(self,_button=None):
+        self.show_browser(); self.refresh_running_apps()
+    @staticmethod
+    def process_app_name(cwd,root,process):
+        current=cwd
+        while True:
+            package=current/"package.json"
+            if package.is_file():
+                try:
+                    name=json.loads(package.read_text(encoding="utf-8")).get("name")
+                    if name:return name
+                except (OSError,ValueError,TypeError):pass
+            if current==root or current.parent==current:break
+            current=current.parent
+        return cwd.name or process
+    def detect_running_apps(self):
+        """Associa sockets locais ao cwd das worktrees; não exibe serviços alheios."""
+        roots=[]
+        for entry in self.entries:
+            for raw in entry.get("folders") or []:
+                try:root=Path(raw).resolve()
+                except OSError:continue
+                roots.append((entry.get("name") or "Agente",root))
+        if not roots:return []
+        try:lines=subprocess.run(["ss","-H","-ltnp"],text=True,capture_output=True,timeout=4).stdout.splitlines()
+        except (OSError,subprocess.TimeoutExpired):return []
+        apps={}
+        for line in lines:
+            pid_match=re.search(r"pid=(\d+)",line); fields=line.split()
+            if not pid_match or len(fields)<4:continue
+            local=fields[3]; port_match=re.search(r":(\d+)$",local)
+            if not port_match:continue
+            port=int(port_match.group(1)); pid=int(pid_match.group(1))
+            if port<1024:continue
+            try:cwd=Path(f"/proc/{pid}/cwd").resolve(); command=Path(f"/proc/{pid}/comm").read_text(encoding="utf-8").strip()
+            except OSError:continue
+            owner=None; matched_root=None
+            for agent,root in roots:
+                try:inside=cwd==root or cwd.is_relative_to(root)
+                except (OSError,ValueError):inside=False
+                if inside:owner=agent; matched_root=root; break
+            if not owner:continue
+            name=self.process_app_name(cwd,matched_root,command); url=f"http://127.0.0.1:{port}"
+            apps[url]={"url":url,"port":port,"pid":pid,"process":command,"cwd":str(cwd),"agent":owner,"name":name,"label":f"{name}  ·  :{port}  ·  {owner}"}
+        return sorted(apps.values(),key=lambda app:(app["agent"].lower(),app["port"]))
+    def refresh_running_apps(self):
+        if self.closed:return False
+        if self.apps_scanning:return True
+        self.apps_scanning=True
+        def scan():
+            try:apps=self.detect_running_apps()
+            except Exception:traceback.print_exc(); apps=[]
+            GLib.idle_add(self.apply_running_apps,apps)
+        threading.Thread(target=scan,daemon=True).start(); return True
+    def apply_running_apps(self,apps):
+        self.apps_scanning=False
+        if self.closed:return False
+        self.running_apps=apps; self.apps_button.set_label(f"◉ Aplicações · {len(apps)}"); current=self.browser.web.get_uri() or ""
+        self.browser.set_apps(apps)
+        if self.browser.get_visible() and apps and (not current or current=="about:blank"):self.browser.open_url(apps[0]["url"])
+        return False
     def hide_browser(self):
         self.browser.hide(); self.browser.set_no_show_all(True); GLib.idle_add(self.reflow_after_resize)
     def build_artifact_explorer(self):

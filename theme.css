@@ -273,6 +273,10 @@ window.theme-inferno .workspace-usage-overview { background: rgba(255,106,0,.05)
 .artifact-toggle:hover, .artifact-toggle:checked { color: #f8f8f2; background: #292a35; }
 .artifact-folder { min-height: 23px; padding: 0 9px; margin: 2px 5px; color: @muted; background: transparent; border: 0; font-size: 9px; }
 .artifact-folder:hover { color: @text; background: rgba(255,255,255,.06); }
+.apps-button { min-height: 23px; padding: 0 10px; margin: 2px 2px; color: #8be9fd; background: rgba(139,233,253,.06); border: 1px solid rgba(139,233,253,.18); font-size: 9px; font-weight: bold; }
+.apps-button:hover { color: #fff; background: rgba(139,233,253,.14); border-color: rgba(139,233,253,.45); }
+.browser-appbar { min-height: 31px; background: rgba(0,0,0,.16); border-bottom: 1px solid rgba(255,255,255,.08); }
+.browser-appbar combobox button { min-height: 25px; color: @text; background: rgba(255,255,255,.04); border-color: rgba(255,255,255,.12); }
 .artifact-list { background: #18181f; border: 0; }
 .artifact-explorer { background: #18181f; border-top: 1px solid rgba(255,255,255,.08); }
 .artifact-toolbar { min-height: 30px; background: #20212a; border-bottom: 1px solid rgba(255,255,255,.08); }
