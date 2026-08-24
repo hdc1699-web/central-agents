@@ -1,0 +1,6 @@
+central-agents (0.1.0) UNRELEASED; urgency=medium
+
+  * Adiciona o primeiro pacote instalável para Ubuntu.
+  * Instala a interface, o controle local e o atalho gráfico.
+
+ -- Bruno Luiz <50926585+BRL4528@users.noreply.github.com>  Fri, 21 Aug 2026 16:43:49 -0300

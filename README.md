@@ -325,7 +325,84 @@ comando de resposta, e o título do quadrante mostra `• msg de <remetente>`.
 Quebras de linha viram espaços para não disparar envios parciais no prompt do
 agente. Agentes encerrados ficam fora de `broadcast` e de `--to all`.
 
-## Executar
+## Instalar no Ubuntu
+
+O pacote Debian instala a interface, o comando de controle e o atalho **Central
+de Agentes** no menu de aplicativos. No terminal, entre na pasta que contém o
+arquivo `.deb` e execute:
+
+```bash
+sudo apt install ./central-agents_0.1.0_all.deb
+```
+
+O `apt` também instala as dependências declaradas pelo pacote. Depois, abra pelo
+menu ou execute explicitamente o lançador instalado:
+
+```bash
+/usr/bin/central-agents-gui
+```
+
+Para atualizar, instale o arquivo `.deb` da versão nova com o mesmo comando. O
+gerenciador de pacotes substituirá os arquivos do programa sem apagar as
+configurações do usuário.
+
+Para remover o programa:
+
+```bash
+sudo apt remove central-agents
+```
+
+Os dados pessoais em `~/.config/central-agents/` permanecem disponíveis para
+uma instalação futura.
+
+### Construir o pacote a partir do código-fonte
+
+Instale as ferramentas de construção:
+
+```bash
+sudo apt update
+sudo apt install -y build-essential debhelper lintian desktop-file-utils
+```
+
+Na raiz do repositório, gere e valide o pacote:
+
+```bash
+dpkg-buildpackage -b -us -uc
+lintian ../central-agents_0.1.0_amd64.changes
+```
+
+O arquivo instalável será criado na pasta acima do repositório como
+`central-agents_0.1.0_all.deb`.
+
+No WSL, mantenha o repositório no filesystem do Ubuntu, por exemplo em
+`~/projetos/central-agents`. Pastas montadas a partir do Windows, como `/mnt/c`,
+podem não representar corretamente as permissões exigidas pelo empacotador.
+
+### Migrar uma instalação manual anterior
+
+Versões anteriores do instalador para WSL criavam lançadores em `~/.local/bin`.
+Confira se eles ainda têm prioridade sobre os comandos do pacote:
+
+```bash
+type -a central-agents-gui
+type -a central-agentes
+```
+
+Se o primeiro resultado estiver em `~/.local/bin`, preserve os lançadores
+antigos como backup e atualize o cache do shell:
+
+```bash
+mv ~/.local/bin/central-agents-gui ~/.local/bin/central-agents-gui.anterior
+mv ~/.local/bin/central-agentes ~/.local/bin/central-agentes.anterior
+hash -r
+```
+
+Depois disso, os comandos devem apontar para `/usr/bin`.
+
+### Executar sem instalar
+
+Durante o desenvolvimento, a Central também pode ser iniciada diretamente da
+raiz do repositório:
 
 ```bash
 ./abrir-central.sh
