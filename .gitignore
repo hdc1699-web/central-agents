@@ -9,3 +9,11 @@ __pycache__/
 graphify-out/
 ANALISE-BUGS-GARGALOS.md
 .DS_Store
+
+# Arquivos temporários gerados pelo empacotamento Debian.
+/debian/.debhelper/
+/debian/central-agents/
+/debian/debhelper-build-stamp
+/debian/files
+/debian/*.debhelper.log
+/debian/*.substvars

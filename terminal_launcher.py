@@ -2,7 +2,7 @@
 """Central de Agentes: terminais em grade e consumo local por conta."""
 from __future__ import annotations
 
-import hashlib, json, math, os, re, shlex, signal, socket, subprocess, sys, threading, time, traceback, unicodedata, uuid
+import hashlib, json, math, os, re, shlex, shutil, signal, socket, subprocess, sys, threading, time, traceback, unicodedata, uuid
 from datetime import datetime, timezone
 from dataclasses import asdict
 from pathlib import Path
@@ -29,6 +29,9 @@ def recv_all(connection, limite=8*1024*1024):
     return b"".join(pedacos)
 
 APP_DIR = Path(__file__).resolve().parent
+DATA_DIR = Path(os.environ.get("CENTRAL_AGENTS_DATA_DIR", "/usr/share/central-agents"))
+if not DATA_DIR.is_dir():
+    DATA_DIR = APP_DIR
 USER_CONFIG_DIR = user_config_dir()
 PROFILES_FILE = USER_CONFIG_DIR / "perfis.json"
 STATE_FILE = USER_CONFIG_DIR / "estado.json"
@@ -53,7 +56,7 @@ KANBAN_STAGES = (("backlog","BACKLOG"),("ready","PRONTO"),("doing","EM ANDAMENTO
 ESPERA_DIGITACAO = 0.30       # s entre tentativas de entregar num quadrante sendo digitado
 TETO_ESPERA_DIGITACAO = 5.0   # s de espera maxima: passando disso entrega mesmo assim, para nao perder a mensagem
 SOCKET_PATH = Path(f"/tmp/central-agentes-{os.getuid()}.sock")
-CONTROL_COMMAND = str(Path.home() / ".local/bin/central-agentes")
+CONTROL_COMMAND = shutil.which("central-agentes") or str(Path.home() / ".local/bin/central-agentes")
 MAX_AGENTS_PER_PANEL = 24
 LOCK_CONTEXT = threading.Lock()
 LOCK_WORKTREE = threading.Lock()   # git worktree add concorrente no mesmo repo colide no index.lock
@@ -2601,7 +2604,7 @@ class MainWindow(Gtk.Window):
         dlg=Gtk.MessageDialog(transient_for=self,message_type=Gtk.MessageType.WARNING,buttons=Gtk.ButtonsType.OK,text=text); dlg.run(); dlg.destroy()
 
 def main():
-    css=Gtk.CssProvider(); css.load_from_path(str(APP_DIR/"theme.css"))
+    css=Gtk.CssProvider(); css.load_from_path(str(DATA_DIR/"theme.css"))
     Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(),css,Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
     window=MainWindow(); window.connect("destroy",Gtk.main_quit); window.show_all()
     try:Gtk.main()

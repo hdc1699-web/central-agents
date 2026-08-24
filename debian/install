@@ -1,0 +1,14 @@
+terminal_launcher.py usr/lib/central-agents/
+central_agents_ctl.py usr/lib/central-agents/
+mascote.py usr/lib/central-agents/
+mascotes_flutuantes.py usr/lib/central-agents/
+persona_store.py usr/lib/central-agents/
+skin_store.py usr/lib/central-agents/
+central_agents/*.py usr/lib/central-agents/central_agents/
+theme.css usr/share/central-agents/
+assets/* usr/share/central-agents/assets/
+packaging/linux/central-agents-gui usr/bin/
+packaging/linux/central-agentes usr/bin/
+packaging/linux/io.github.brl4528.CentralAgents.desktop usr/share/applications/
+packaging/linux/central-agents-gui.1 usr/share/man/man1/
+packaging/linux/central-agentes.1 usr/share/man/man1/

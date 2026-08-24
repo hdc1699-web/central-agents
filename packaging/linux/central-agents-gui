@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+
+cd "${HOME}"
+exec python3 /usr/lib/central-agents/terminal_launcher.py "$@"

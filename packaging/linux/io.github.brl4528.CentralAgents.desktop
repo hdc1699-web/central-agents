@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.5
+Type=Application
+Name=Central de Agentes
+GenericName=Orquestração local de agentes
+Comment=Coordene agentes de programação em terminais integrados
+TryExec=/usr/bin/central-agents-gui
+Exec=/usr/bin/central-agents-gui
+Icon=utilities-terminal
+Terminal=false
+Categories=Development;
+Keywords=IA;Agentes;Claude;Codex;Gemini;Terminal;
+StartupNotify=true

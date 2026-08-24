@@ -1,0 +1,40 @@
+.TH CENTRAL-AGENTES 1 "agosto de 2026" "Central de Agentes 0.1.0" "Comandos do usuário"
+.SH NOME
+central-agentes \- controla uma Central de Agentes em execução
+.SH SINOPSE
+.B central-agentes
+.I comando
+.RI [ opções ]
+.SH DESCRIÇÃO
+Envia comandos para a interface gráfica da Central de Agentes por meio de uma
+conexão local. A interface deve estar em execução.
+.SH COMANDOS
+.TP
+.B list
+Lista os agentes ativos.
+.TP
+.B spawn
+Cria agentes subordinados.
+.TP
+.B send
+Envia uma mensagem para um agente.
+.TP
+.B broadcast
+Envia uma mensagem para todos os outros agentes.
+.TP
+.B report
+Entrega um resultado ao agente principal.
+.TP
+.B browser
+Controla o navegador integrado.
+.TP
+.B task
+Consulta ou atualiza o pipeline de tarefas.
+.SH OPÇÕES
+Execute
+.B central-agentes comando --help
+para consultar as opções de cada comando.
+.SH VEJA TAMBÉM
+.BR central-agents-gui (1)
+.SH AUTOR
+Bruno Luiz e colaboradores do projeto Central de Agentes.
