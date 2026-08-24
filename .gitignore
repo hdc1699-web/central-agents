@@ -17,3 +17,6 @@ ANALISE-BUGS-GARGALOS.md
 /debian/files
 /debian/*.debhelper.log
 /debian/*.substvars
+
+# Instalador gerado pelo Inno Setup.
+/packaging/windows/output/
