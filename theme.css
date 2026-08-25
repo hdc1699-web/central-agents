@@ -277,6 +277,7 @@ window.theme-inferno .workspace-usage-overview { background: rgba(255,106,0,.05)
 .apps-button:hover { color: #fff; background: rgba(139,233,253,.14); border-color: rgba(139,233,253,.45); }
 .browser-appbar { min-height: 31px; background: rgba(0,0,0,.16); border-bottom: 1px solid rgba(255,255,255,.08); }
 .browser-appbar combobox button { min-height: 25px; color: @text; background: rgba(255,255,255,.04); border-color: rgba(255,255,255,.12); }
+.browser-placeholder { color: rgba(189,147,249,.55); font-size: 11px; letter-spacing: 1px; }
 .artifact-list { background: #18181f; border: 0; }
 .artifact-explorer { background: #18181f; border-top: 1px solid rgba(255,255,255,.08); }
 .artifact-toolbar { min-height: 30px; background: #20212a; border-bottom: 1px solid rgba(255,255,255,.08); }

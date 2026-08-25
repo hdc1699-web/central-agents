@@ -207,6 +207,21 @@ worktrees da sessão. O seletor **Aplicações em execução** mostra o nome obt
 `package.json`, a porta e o agente responsável, permitindo alternar rapidamente
 entre vários fronts. Processos fora das pastas dos agentes não são exibidos.
 
+## Desempenho com várias sessões
+
+A Central limita trabalho periódico para que o custo não cresça de forma
+agressiva ao abrir mais grades:
+
+- callbacks iniciais executam uma única vez; timers posteriores respeitam seus
+  intervalos, sem loops de `idle` ocupando um núcleo inteiro;
+- apenas o painel visível anima mascotes a 4 fps; sessões ocultas atualizam o
+  estado uma vez por segundo e não redesenham;
+- o WebKit do navegador só é criado quando o navegador é realmente aberto;
+- cada VTE mantém até 8 mil linhas de histórico;
+- varreduras Git completas só ocorrem com o Explorer aberto;
+- consumo, aplicações locais, checkpoints e estado dos mascotes usam intervalos
+  desacoplados e mais econômicos.
+
 ```bash
 central-agentes browser open http://localhost:3000
 central-agentes browser snapshot

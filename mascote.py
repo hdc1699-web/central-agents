@@ -16,7 +16,7 @@ import skin_store
 
 LARGURA, ALTURA = 86, 108          # canvas do mascote (inclui o rótulo de estado)
 LINHAS_LIDAS = 18                  # quantas linhas do fim da tela são raspadas
-INTERVALO_LEITURA = 0.30           # s entre raspagens do mesmo terminal
+INTERVALO_LEITURA = 0.75           # s entre raspagens do mesmo terminal; estado humano não exige polling agressivo
 PARADO = 2.2                       # s sem saída nova = deixou de estar "trabalhando"
 OCIOSO = 4.0                       # s sem saída nova = ocioso
 DIGITANDO = 1.4                    # s desde a última tecla do usuário
@@ -95,7 +95,9 @@ class Mascote(Gtk.DrawingArea):
         self.queue_draw(); return False
 
     def definir_skin(self, skin):
-        self.skin = skin_store.get(skin)["id"]
+        resolved=skin_store.get(skin)["id"]
+        if resolved==self.skin:return
+        self.skin = resolved
         self.set_tooltip_text(f"Skin {self._spec()['name']} · passe o mouse para interagir")
         self.queue_draw()
 
@@ -377,7 +379,7 @@ class Controlador:
         if agora - self.digitou_em < DIGITANDO: return "digitando", ""
         return "pensando", ""
 
-    def tick(self, agora, fase):
+    def tick(self, agora, fase, redraw=True):
         estado, detalhe = self._classificar(agora)
         if estado != self.estado: self.estado = estado; self.mudou_estado_em = agora
         if estado in ("codificando", "lendo", "executando", "pensando"):
@@ -385,7 +387,7 @@ class Controlador:
             detalhe = f"{decorrido}s" if decorrido else ""
         anterior = self.widget.estado
         self.widget.fase = fase; self.widget.definir(estado, detalhe)
-        if ESTADOS[estado][2] or estado != anterior: self.widget.queue_draw()
+        if redraw and (ESTADOS[estado][2] or estado != anterior): self.widget.queue_draw()
 
 
 def envolver(terminal: Vte.Terminal, skin="classic"):
@@ -481,22 +483,25 @@ class CamadaVoo(Gtk.DrawingArea):
 
 
 class Animador:
-    """Um único timer para todos os mascotes do painel — 12 fps, parado quando a janela não está visível."""
+    """Timer adaptativo: 4 fps no painel visível e 1 leitura/s quando oculto."""
 
-    def __init__(self, janela, controladores, fps=12):
+    def __init__(self, janela, controladores, fps=4):
         self.janela = janela; self.controladores = controladores; self.ativo = True
-        self.inicio = time.monotonic(); self.visivel = True
+        self.inicio = time.monotonic(); self.visivel = True; self.ultima_leitura_oculta=0.0
         GLib.timeout_add(int(1000 / fps), self._passo)
 
     def _passo(self):
         if not self.ativo: return False
-        # Mesmo oculto na grade, o controlador continua lendo o terminal. O painel
-        # flutuante usa esse estado e não pode congelar só porque a sobreposição foi escondida.
-        if self.janela.get_mapped():
-            agora = time.monotonic(); fase = agora - self.inicio
-            for controlador in list(self.controladores):
-                try: controlador.tick(agora, fase)
-                except Exception: pass          # um mascote com problema nunca derruba o painel
+        agora = time.monotonic(); painel_visivel=self.janela.get_mapped(); desenhar=painel_visivel and self.visivel
+        # Sessões escondidas ainda atualizam o estado para o widget flutuante, mas só 1x/s
+        # e sem invalidar áreas Cairo que não estão na tela.
+        if not painel_visivel and agora-self.ultima_leitura_oculta<1.0:return True
+        if not desenhar and painel_visivel and agora-self.ultima_leitura_oculta<1.0:return True
+        if not desenhar:self.ultima_leitura_oculta=agora
+        fase = agora - self.inicio
+        for controlador in list(self.controladores):
+            try: controlador.tick(agora, fase, redraw=desenhar)
+            except Exception: pass          # um mascote com problema nunca derruba o painel
         return True
 
     def parar(self):

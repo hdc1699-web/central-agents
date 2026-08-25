@@ -78,7 +78,9 @@ class FloatingMascots(Gtk.Window):
         self.aviso.get_style_context().add_class("floating-aviso"); self.aviso.set_no_show_all(True)
         outer.pack_start(self.aviso,False,False,0)
         self.connect("destroy",lambda *_:Gtk.main_quit()); self.show_all()
-        GLib.timeout_add(350,self.refresh); GLib.timeout_add(80,self.animate); self.refresh()
+        # O arquivo de estado agora recebe heartbeat a cada segundo; ler 3x mais rápido só
+        # repetia JSON, reconstrução de labels e desenhos idênticos.
+        GLib.timeout_add_seconds(1,self.refresh); GLib.timeout_add(250,self.animate); self.refresh()
 
     # ---------- janela ----------
     def drag(self,_widget,event):

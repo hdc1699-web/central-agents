@@ -16,6 +16,14 @@ import mascote
 import skin_store
 import persona_store
 
+def run_once(callback,*args):
+    """Executa callback de timer uma vez quando usado em GLib.idle_add.
+
+    Muitos callbacks periódicos retornam True para manter seu timeout. Repassar esse retorno
+    ao idle loop cria uma repetição sem intervalo e pode ocupar 100% da CPU.
+    """
+    callback(*args); return False
+
 def recv_all(connection, limite=8*1024*1024):
     """Drena o socket ate EOF. O cliente faz shutdown(SHUT_WR) depois de enviar, entao um
     recv() unico truncava — ou derrubava com RST — payload grande: spawn --prompt e
@@ -635,13 +643,26 @@ class BrowserPane(Gtk.Box):
         bar=Gtk.Box(spacing=4,margin_start=5,margin_end=5,margin_top=4,margin_bottom=5); self.actor=Gtk.Label(label="controle manual",xalign=0); self.url=Gtk.Entry(); self.url.set_placeholder_text("Digite uma URL, por exemplo localhost:3000")
         back=Gtk.Button(label="‹"); forward=Gtk.Button(label="›"); reload_button=Gtk.Button(label="↻"); external=Gtk.Button(label="↗"); go=Gtk.Button(label="IR")
         back.set_tooltip_text("Voltar"); forward.set_tooltip_text("Avançar"); reload_button.set_tooltip_text("Recarregar"); external.set_tooltip_text("Abrir no navegador do sistema")
-        back.connect("clicked",lambda *_:self.web.go_back() if self.web.can_go_back() else None); forward.connect("clicked",lambda *_:self.web.go_forward() if self.web.can_go_forward() else None); reload_button.connect("clicked",lambda *_:self.web.reload()); external.connect("clicked",self.open_external); go.connect("clicked",lambda *_:self.open_url(self.url.get_text()))
+        back.connect("clicked",lambda *_:self.go_back()); forward.connect("clicked",lambda *_:self.go_forward()); reload_button.connect("clicked",lambda *_:self.reload()); external.connect("clicked",self.open_external); go.connect("clicked",lambda *_:self.open_url(self.url.get_text()))
         self.url.connect("activate",lambda *_:self.open_url(self.url.get_text()))
         bar.pack_start(back,False,False,0); bar.pack_start(forward,False,False,0); bar.pack_start(reload_button,False,False,0); bar.pack_start(self.url,True,True,0); bar.pack_start(go,False,False,0); bar.pack_start(external,False,False,0); bar.pack_end(self.actor,False,False,5)
-        self.web=WebKit2.WebView(); self.web.set_hexpand(True); self.web.set_vexpand(True)
+        # WebKit é caro mesmo em about:blank. Com várias sessões, criar um WebView por painel
+        # antecipadamente reservava centenas de MB. Ele nasce somente no primeiro uso.
+        self.web=None; self.web_host=Gtk.Box(); self.web_host.set_hexpand(True); self.web_host.set_vexpand(True)
+        self.web_placeholder=Gtk.Label(label="Selecione uma aplicação ou digite uma URL",justify=Gtk.Justification.CENTER); self.web_placeholder.get_style_context().add_class("browser-placeholder"); self.web_host.pack_start(self.web_placeholder,True,True,0)
+        self.pack_start(appbar,False,False,0); self.pack_start(bar,False,False,0); self.pack_start(self.web_host,True,True,0)
+    def ensure_web(self):
+        if self.web is not None:return self.web
+        self.web_host.remove(self.web_placeholder); self.web=WebKit2.WebView(); self.web.set_hexpand(True); self.web.set_vexpand(True)
         settings=self.web.get_settings(); settings.set_enable_developer_extras(True)
-        self.web.connect("notify::uri",lambda view,_p:self.url.set_text(view.get_uri() or ""))
-        self.pack_start(appbar,False,False,0); self.pack_start(bar,False,False,0); self.pack_start(self.web,True,True,0)
+        self.web.connect("notify::uri",lambda view,_p:self.url.set_text(view.get_uri() or "")); self.web_host.pack_start(self.web,True,True,0); self.web_host.show_all(); return self.web
+    def current_uri(self):return self.web.get_uri() if self.web is not None else ""
+    def go_back(self):
+        if self.web is not None and self.web.can_go_back():self.web.go_back()
+    def go_forward(self):
+        if self.web is not None and self.web.can_go_forward():self.web.go_forward()
+    def reload(self):
+        if self.web is not None:self.web.reload()
     def set_apps(self,apps):
         current=self.apps_combo.get_active_id(); self.updating_apps=True; self.apps=list(apps); self.apps_combo.remove_all()
         if apps:
@@ -655,9 +676,9 @@ class BrowserPane(Gtk.Box):
     def open_url(self,url):
         url=(url or "about:blank").strip()
         if "://" not in url and not url.startswith("about:"):url="http://"+url
-        self.web.load_uri(url)
+        self.ensure_web().load_uri(url)
     def open_external(self,_button):
-        url=self.web.get_uri() or self.url.get_text()
+        url=self.current_uri() or self.url.get_text()
         if url:
             try:subprocess.Popen(["xdg-open",url],start_new_session=True)
             except OSError as error:print(f"Não foi possível abrir {url}: {error}",file=sys.stderr)
@@ -665,13 +686,13 @@ class BrowserPane(Gtk.Box):
         def finished(view,result,_data=None):
             try:callback({"ok":True,"result":view.evaluate_javascript_finish(result).to_string()})
             except Exception as error:callback({"ok":False,"error":str(error)})
-        self.web.evaluate_javascript(script,-1,None,None,None,finished,None)
+        self.ensure_web().evaluate_javascript(script,-1,None,None,None,finished,None)
     def execute(self,request,callback):
         command=request.get("browser_command")
         if command=="open":self.open_url(request.get("url")); callback({"ok":True,"url":request.get("url")}); return
-        if command=="reload":self.web.reload(); callback({"ok":True}); return
+        if command=="reload":self.reload(); callback({"ok":True}); return
         if command=="back":
-            if self.web.can_go_back():self.web.go_back()
+            self.go_back()
             callback({"ok":True}); return
         if command=="snapshot":
             script="""(()=>JSON.stringify({title:document.title,url:location.href,elements:[...document.querySelectorAll('a,button,input,textarea,select,[role=button]')].slice(0,120).map((e,i)=>({i,tag:e.tagName.toLowerCase(),text:(e.innerText||e.value||e.getAttribute('aria-label')||e.placeholder||'').trim().slice(0,160),selector:e.id?'#'+CSS.escape(e.id):e.tagName.toLowerCase()+':nth-of-type('+([...e.parentElement.children].filter(x=>x.tagName===e.tagName).indexOf(e)+1)+')'}))}))()"""
@@ -685,7 +706,7 @@ class BrowserPane(Gtk.Box):
             def shot_done(view,result,_data=None):
                 try:view.get_snapshot_finish(result).write_to_png(str(path)); callback({"ok":True,"path":str(path)})
                 except Exception as error:callback({"ok":False,"error":str(error)})
-            self.web.get_snapshot(WebKit2.SnapshotRegion.FULL_DOCUMENT,WebKit2.SnapshotOptions.NONE,None,shot_done,None); return
+            self.ensure_web().get_snapshot(WebKit2.SnapshotRegion.FULL_DOCUMENT,WebKit2.SnapshotOptions.NONE,None,shot_done,None); return
         else:callback({"ok":False,"error":"Comando de navegador desconhecido"}); return
         self.javascript(script,callback)
 
@@ -810,15 +831,22 @@ class TerminalPanel(Gtk.Box):
         else:
             for profile,model,name,role,auto_mode,browser_access,skin_id,persona_id in sessions:
                 self.add_agent(profile,model=model,display_name=name,role=role,auto_mode=auto_mode,browser_access=browser_access,skin_id=skin_id,persona_id=persona_id)
-        self.animador=mascote.Animador(embedded_host,self.controladores)
+        # O próprio painel informa visibilidade ao animador. Usar a MainWindow aqui fazia
+        # sessões escondidas no Gtk.Stack continuarem desenhando todos os mascotes.
+        self.animador=mascote.Animador(self,self.controladores)
         alternar=Gtk.ToggleButton(label="Mascotes"); alternar.set_active(True)
         alternar.set_tooltip_text("Mostra ou esconde o mascote de estado de cada agente")
         alternar.connect("toggled",self.alternar_mascotes)
         self.overlay_grade.connect("size-allocate",self.window_resized)
         self.connect("destroy",self.panel_destroyed)
         GLib.timeout_add_seconds(15,self.update_cycle_status)
-        GLib.timeout_add_seconds(120,self.autosave_resume)
-        self.artifact_signature=None; self.artifact_count=0; self.artifact_scanning=False; self.apps_scanning=False; self.running_apps=[]; GLib.timeout_add_seconds(5,self.refresh_artifacts); GLib.idle_add(self.refresh_artifacts); GLib.timeout_add_seconds(8,self.refresh_running_apps); GLib.idle_add(self.refresh_running_apps)
+        GLib.timeout_add_seconds(300,self.autosave_resume)
+        # idle_add repete IMEDIATAMENTE enquanto o callback devolve True. refresh_artifacts,
+        # refresh_running_apps e refresh_agent_tokens são callbacks de timer (True = continuar),
+        # portanto precisam ser embrulhados para a primeira execução retornar False.
+        self.artifact_signature=None; self.artifact_count=0; self.artifact_scanning=False; self.apps_scanning=False; self.running_apps=[]
+        GLib.timeout_add_seconds(15,self.refresh_artifacts); GLib.idle_add(run_once,self.refresh_artifacts)
+        GLib.timeout_add_seconds(20,self.refresh_running_apps); GLib.idle_add(run_once,self.refresh_running_apps)
         self.apply_theme(self.orchestration.get("theme","dracula"))
         embedded_host.attach_panel(self)
     def panel_visible(self):
@@ -938,7 +966,7 @@ class TerminalPanel(Gtk.Box):
     def apply_running_apps(self,apps):
         self.apps_scanning=False
         if self.closed:return False
-        self.running_apps=apps; self.apps_button.set_label(f"◉ Aplicações · {len(apps)}"); current=self.browser.web.get_uri() or ""
+        self.running_apps=apps; self.apps_button.set_label(f"◉ Aplicações · {len(apps)}"); current=self.browser.current_uri() or ""
         self.browser.set_apps(apps)
         if self.browser.get_visible() and apps and (not current or current=="about:blank"):self.browser.open_url(apps[0]["url"])
         return False
@@ -1041,6 +1069,7 @@ class TerminalPanel(Gtk.Box):
         if active:
             height=max(260,min(480,int(self.get_allocated_height()*.42))); self.artifact_explorer.set_size_request(-1,height)
             GLib.idle_add(lambda:(self.workspace_pane.set_position(max(220,self.workspace_pane.get_allocated_height()-height)),False)[1])
+            self.artifact_signature=None; self.refresh_artifacts()
     def open_artifact_folder(self,_button=None):
         folder=self.artifact_session_dir(); folder.mkdir(parents=True,exist_ok=True)
         try:subprocess.Popen(["xdg-open",str(folder)],start_new_session=True)
@@ -1073,7 +1102,7 @@ class TerminalPanel(Gtk.Box):
         if extension in {".doc",".docx",".odt"}:return "x-office-document-symbolic"
         if extension in {".html",".htm",".json",".yaml",".yml"}:return "text-x-script-symbolic"
         return "text-x-generic-symbolic"
-    def discover_artifacts(self):
+    def discover_artifacts(self,full_git_scan=False):
         """Entrega oficial + documentos alterados no Git, sem varrer node_modules inteiros."""
         found={}
         session_root=self.artifact_session_dir()
@@ -1091,6 +1120,12 @@ class TerminalPanel(Gtk.Box):
             if output.is_dir():
                 try:paths.extend(p for p in output.rglob("*") if p.is_file() and p.suffix.lower() in ARTIFACT_EXTENSIONS)
                 except OSError:pass
+            if not full_git_scan:
+                for path in paths:
+                    try:resolved=path.resolve(); stat=resolved.stat()
+                    except OSError:continue
+                    found[str(resolved)]=(owner,resolved,stat.st_mtime,stat.st_size)
+                continue
             roots=set()
             for folder in entry.get("folders") or []:
                 try:
@@ -1116,9 +1151,9 @@ class TerminalPanel(Gtk.Box):
     def refresh_artifacts(self):
         if self.closed:return False
         if self.artifact_scanning:return True
-        self.artifact_scanning=True
+        self.artifact_scanning=True; full_git_scan=self.artifact_toggle.get_active()
         def scan():
-            try:artifacts=self.discover_artifacts()
+            try:artifacts=self.discover_artifacts(full_git_scan)
             except Exception:
                 traceback.print_exc(); artifacts=[]
             GLib.idle_add(self.apply_artifacts,artifacts)
@@ -1150,7 +1185,9 @@ class TerminalPanel(Gtk.Box):
         display_name=display_name or role or profile.name
         label=f"{prefix}{display_name}"+(f" — {role}" if role and role!=display_name else "")+f" • {profile.agent}"
         frame = Gtk.Frame(); set_frame_label(frame,label); frame.set_hexpand(True); frame.set_vexpand(True)
-        term = Vte.Terminal(); term.set_scrollback_lines(20000); term.set_font_scale(.84)
+        # Dez terminais com 20 mil linhas retinham muita memória de glyph/layout. O histórico
+        # operacional continua confortável com 8 mil linhas e reduz bastante o custo por sessão.
+        term = Vte.Terminal(); term.set_scrollback_lines(8000); term.set_font_scale(.84)
         # VTE 0.76 sempre adapta a visualização ao redimensionar; o setter antigo foi
         # descontinuado e só produzia DeprecationWarning na abertura.
         term.set_size(24,6); term.set_size_request(80,60); term.set_hexpand(True); term.set_vexpand(True)
@@ -1779,12 +1816,12 @@ class MainWindow(Gtk.Window):
         self.select_page(None,"grade","Configuração","Monte a equipe, escolha contas e defina o objetivo")
         self.control_socket = None; self.control_running = True; self.start_control_server()
         self.connect("destroy", self.stop_control_server)
-        GLib.timeout_add_seconds(10, self.refresh_usage)
+        GLib.timeout_add_seconds(30, self.refresh_usage)
         GLib.timeout_add_seconds(5,self.refresh_sessions_list_ticker)
         self.agent_tokens={}; self.tokens_running=False
-        GLib.timeout_add(400,self.publish_mascot_state)
-        GLib.timeout_add_seconds(6,self.refresh_agent_tokens)
-        GLib.idle_add(self.refresh_agent_tokens)
+        GLib.timeout_add_seconds(1,self.publish_mascot_state)
+        GLib.timeout_add_seconds(30,self.refresh_agent_tokens)
+        GLib.idle_add(run_once,self.refresh_agent_tokens)
         self.publish_mascot_state()
     def select_page(self,_button,key,title,subtitle):
         if getattr(self,"selecting_page",False):return
@@ -1797,6 +1834,7 @@ class MainWindow(Gtk.Window):
             for page_key,button,_title,_subtitle in self.nav_buttons:
                 expected=page_key==key
                 if button.get_active()!=expected:button.set_active(expected)
+            if key=="consumo":self.refresh_usage(); self.refresh_agent_tokens()
         finally:self.selecting_page=False
     def attach_panel(self,panel):
         # O rótulo precisa identificar a sessão, não só o Ambiente: com várias sessões concorrentes
@@ -2591,6 +2629,9 @@ class MainWindow(Gtk.Window):
         10 s, com 24 VTEs animando junto). Agora a leitura vai para uma thread e so a atualizacao
         dos rotulos volta para o main loop."""
         if not hasattr(self,"usage_list"):return True
+        # A varredura percorre históricos JSONL de todas as contas; fora da página de
+        # consumo ela não traz nenhum benefício visual e só compete com VTE/WebKit por I/O.
+        if hasattr(self,"page_stack") and self.page_stack.get_visible_child_name()!="consumo":return True
         if getattr(self,"lendo_uso",False):return True      # ciclo anterior ainda rodando
         self.lendo_uso=True; perfis=list(self.profiles)
         def trabalhar():
