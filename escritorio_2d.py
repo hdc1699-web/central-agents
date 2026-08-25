@@ -154,12 +154,27 @@ class OfficeScene(Gtk.DrawingArea):
             cell=self.sprite_sheet.get_width()//5; source=self.sprite_sheet.new_subpixbuf(index*cell,0,cell if index<4 else self.sprite_sheet.get_width()-index*cell,self.sprite_sheet.get_height())
             self.render_cache[key]=source.scale_simple(key[1],key[2],GdkPixbuf.InterpType.NEAREST)
         return self.render_cache[key]
+    def draw_walking_legs(self,cr,agent):
+        """Pernas articuladas leves: dois segmentos e botas, sem outro atlas em memória."""
+        base=self.color_for(agent); pants=tuple(.065+channel*.11 for channel in base); stride=math.sin(self.phase*10)
+        for side in (-1,1):
+            swing=stride*side; cr.save(); cr.translate(side*11,22); cr.rotate(swing*.42)
+            cr.set_source_rgb(*pants); cr.rectangle(-7,0,14,24); cr.fill(); cr.set_source_rgb(*base); cr.rectangle(-7,18,14,3); cr.fill(); cr.translate(0,21); cr.rotate(-swing*.62)
+            cr.set_source_rgb(*pants); cr.rectangle(-6,0,12,23); cr.fill(); cr.translate(0,20)
+            cr.set_source_rgb(.035,.03,.065); foot_shift=5 if swing>0 else -2; cr.rectangle(-8+foot_shift,0,19,9); cr.fill()
+            cr.set_source_rgb(*base); cr.rectangle(-5+foot_shift,1,10,2); cr.fill(); cr.restore()
+        # Pequeno brilho no quadril torna a alternância legível mesmo em personagens escuros.
+        cr.set_source_rgb(*pants); cr.rectangle(-19,17,38,8); cr.fill(); cr.set_source_rgba(*base,.8); cr.rectangle(-15,20,30,2); cr.fill()
     def draw_person(self,cr,agent,x,y,moving):
         state=agent.get("state","ocioso"); status=STATE_COLORS.get(state,(.55,.55,.7)); actor=self.actors.get(agent["id"],{}); pose=actor.get("pose","sitting")
         bob=(4*abs(math.sin(self.phase*10))) if moving else (math.sin(self.phase*3)*1.4 if pose=="talking" else 0)
         cr.save(); cr.translate(x,y+8); cr.scale(1,.32); cr.set_source_rgba(0,0,0,.42); cr.arc(0,0,31,0,math.tau); cr.fill(); cr.restore()
         pixbuf=self.sprite(self.sprite_index(agent)); cr.save(); cr.translate(x,y-56-bob); cr.scale(actor.get("facing",1),1)
-        if pose=="walking":cr.rotate(math.sin(self.phase*10)*.045)
+        if pose=="walking":
+            cr.rotate(math.sin(self.phase*10)*.045); self.draw_walking_legs(cr,agent)
+            # O tronco original permanece fiel à skin; as pernas estáticas do atlas são
+            # recortadas e substituídas pelos membros articulados acima.
+            cr.rectangle(-48,-68,96,99); cr.clip()
         elif pose=="sitting":
             progress=min(1,(time.monotonic()-actor.get("pose_since",0))/.45); progress=progress*progress*(3-2*progress); cr.scale(1,1-.12*progress)
         Gdk.cairo_set_source_pixbuf(cr,pixbuf,-48,-68); cr.paint(); cr.restore()
