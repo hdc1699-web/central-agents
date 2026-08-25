@@ -7,10 +7,13 @@ from pathlib import Path
 
 import gi
 gi.require_version("Gtk","3.0"); gi.require_version("Gdk","3.0"); gi.require_version("PangoCairo","1.0")
-from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango, PangoCairo
 
 STATE_FILE=Path.home()/".local/state/central-agentes/mascotes.json"
 LOCK_FILE=Path(f"/tmp/central-agentes-escritorio-{os.getuid()}.lock")
+APP_DIR=Path(__file__).resolve().parent
+OFFICE_BACKGROUND=APP_DIR/"assets/office2d/cyber-office-v1.png"
+TEAM_SPRITES=APP_DIR/"assets/office2d/team-sprites-v1.png"
 
 CSS=b"""
 window { background:#151323; color:#f8f8f2; }
@@ -61,7 +64,10 @@ class OfficeScene(Gtk.DrawingArea):
         self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK|Gdk.EventMask.POINTER_MOTION_MASK)
         self.connect("draw",self.draw); self.connect("button-press-event",self.clicked)
         self.actors={}; self.hitboxes={}; self.phase=0.; self.last=time.monotonic()
-        GLib.timeout_add(80,self.animate)
+        self.background=GdkPixbuf.Pixbuf.new_from_file(str(OFFICE_BACKGROUND)); self.sprite_sheet=GdkPixbuf.Pixbuf.new_from_file(str(TEAM_SPRITES)); self.render_cache={}
+        # 8 FPS somente durante deslocamentos; parado, o heartbeat de 1 s redesenha a sala.
+        # Assim três grades cheias não ganham um quarto consumidor constante de CPU.
+        GLib.timeout_add(120,self.animate)
     def color_for(self,agent):
         text=(agent.get("name","")+" "+agent.get("role","")).lower()
         return next((color for key,color in ROLE_COLORS.items() if key in text),(.35,.75,1))
@@ -76,11 +82,9 @@ class OfficeScene(Gtk.DrawingArea):
         else:cr.new_path()
     def room_agents(self):return self.window.room_agents()
     def targets(self,w,h,agents):
-        usable_w=max(500,w-330); top=190; cols=max(2,min(4,int(usable_w//235))); positions=[]
-        for index,_agent in enumerate(agents):
-            col=index%cols; row=index//cols; cell_w=usable_w/cols
-            positions.append((55+col*cell_w+cell_w*.45,top+row*190+92))
-        return positions
+        # Pontos de circulação alinhados às mesas e à sala de reunião do cenário isométrico.
+        anchors=((.20,.43),(.78,.48),(.17,.71),(.35,.82),(.68,.78),(.53,.47),(.47,.61),(.62,.62),(.52,.73),(.29,.57),(.73,.64),(.42,.48))
+        return [(w*anchors[i%len(anchors)][0],h*anchors[i%len(anchors)][1]) for i,_agent in enumerate(agents)]
     def animate(self):
         now=time.monotonic(); dt=min(.15,now-self.last); self.last=now; self.phase+=dt
         agents=self.room_agents(); allocation=self.get_allocation(); targets=self.targets(allocation.width,allocation.height,agents)
@@ -100,50 +104,45 @@ class OfficeScene(Gtk.DrawingArea):
             dx,dy=actor["tx"]-actor["x"],actor["ty"]-actor["y"]; dist=math.hypot(dx,dy)
             if dist>1.5:
                 speed=min(dist,110*dt); actor["x"]+=dx/dist*speed; actor["y"]+=dy/dist*speed; moving=True
-        if moving or int(self.phase*4)%4==0:self.queue_draw()
+        if moving:self.queue_draw()
         return True
+    def sprite_index(self,agent):
+        text=(agent.get("name","")+" "+agent.get("role","")).lower()
+        if "orquestr" in text:return 0
+        if "arquitet" in text:return 1
+        if "revisor" in text or "security" in text or "qa" in text:return 3
+        if "devops" in text or "infra" in text:return 4
+        return 2
+    def sprite(self,index):
+        key=(index,96,136)
+        if key not in self.render_cache:
+            cell=self.sprite_sheet.get_width()//5; source=self.sprite_sheet.new_subpixbuf(index*cell,0,cell if index<4 else self.sprite_sheet.get_width()-index*cell,self.sprite_sheet.get_height())
+            self.render_cache[key]=source.scale_simple(key[1],key[2],GdkPixbuf.InterpType.NEAREST)
+        return self.render_cache[key]
     def draw_person(self,cr,agent,x,y,moving):
-        color=self.color_for(agent); state=agent.get("state","ocioso"); pulse=.65+.35*math.sin(self.phase*5)
-        # sombra, pernas, corpo, cabeça e cabelo/acessório em pixel art vetorial
-        cr.set_source_rgba(0,0,0,.28); cr.ellipse if False else None; cr.save(); cr.translate(x,y+24); cr.scale(1,.35); cr.arc(0,0,18,0,math.tau); cr.fill(); cr.restore()
-        step=4*math.sin(self.phase*10) if moving else 0
-        cr.set_line_width(6); cr.set_source_rgb(.15,.12,.23); cr.move_to(x-5,y+9); cr.line_to(x-7-step,y+25); cr.move_to(x+5,y+9); cr.line_to(x+7+step,y+25); cr.stroke()
-        self.rounded(cr,x-13,y-18,26,31,6,color)
-        cr.set_source_rgb(.96,.72,.56); cr.arc(x,y-27,13,0,math.tau); cr.fill()
-        cr.set_source_rgb(.18,.12,.25); cr.rectangle(x-12,y-37,24,8); cr.rectangle(x-13,y-32,5,8); cr.fill()
-        cr.set_source_rgb(.12,.09,.18); cr.arc(x-5,y-28,1.7,0,math.tau); cr.arc(x+5,y-28,1.7,0,math.tau); cr.fill()
-        status=STATE_COLORS.get(state,(.55,.55,.7)); cr.set_source_rgba(*status,.35+.45*pulse); cr.arc(x,y-27,20,0,math.tau); cr.set_line_width(2); cr.stroke()
-        if "orquestr" in agent.get("name","").lower():
-            cr.set_source_rgb(1,.8,.2); cr.move_to(x-12,y-42); cr.line_to(x-5,y-49); cr.line_to(x,y-42); cr.line_to(x+6,y-49); cr.line_to(x+12,y-42); cr.close_path(); cr.fill()
-        self.text(cr,agent.get("name","Agente"),x-70,y+31,10,(.95,.95,1),True,140,Pango.Alignment.CENTER)
-        self.text(cr,state,x-50,y+46,8,status,True,100,Pango.Alignment.CENTER)
-        self.hitboxes[agent["id"]]=(x-25,y-50,50,110)
+        state=agent.get("state","ocioso"); status=STATE_COLORS.get(state,(.55,.55,.7)); bob=(3*abs(math.sin(self.phase*8))) if moving else math.sin(self.phase*2)*1.2
+        cr.save(); cr.translate(x,y+8); cr.scale(1,.32); cr.set_source_rgba(0,0,0,.42); cr.arc(0,0,31,0,math.tau); cr.fill(); cr.restore()
+        pixbuf=self.sprite(self.sprite_index(agent)); Gdk.cairo_set_source_pixbuf(cr,pixbuf,x-48,y-124-bob); cr.paint()
+        pulse=.55+.4*math.sin(self.phase*5); cr.set_source_rgba(*status,pulse); cr.arc(x,y-64-bob,51,0,math.tau); cr.set_line_width(2); cr.stroke()
+        label=agent.get("name","Agente"); self.rounded(cr,x-76,y+13,152,37,8,(.055,.045,.10),status); self.text(cr,label,x-70,y+18,10,(.97,.97,1),True,140,Pango.Alignment.CENTER); self.text(cr,state,x-55,y+34,8,status,True,110,Pango.Alignment.CENTER)
+        if state in ("mensagem","digitando"):
+            self.rounded(cr,x+35,y-130,86,30,10,(.96,.96,1),status); self.text(cr,"falando…",x+42,y-122,9,(.12,.09,.2),True,72,Pango.Alignment.CENTER)
+        self.hitboxes[agent["id"]]=(x-52,y-130,104,182)
     def draw(self,_widget,cr):
         w,h=self.get_allocated_width(),self.get_allocated_height(); self.hitboxes={}
-        # parede e piso colorido
-        cr.set_source_rgb(.12,.10,.20); cr.paint(); cr.set_source_rgb(.18,.14,.30); cr.rectangle(0,0,w,145); cr.fill()
-        cr.set_source_rgb(.16,.13,.24); cr.rectangle(0,145,w,h-145); cr.fill()
-        cr.set_line_width(1)
-        for y in range(145,h,42):
-            for x in range(-42,w,84):
-                offset=42 if (y//42)%2 else 0; cr.set_source_rgba(.55,.4,.9,.10); cr.rectangle(x+offset,y,82,40); cr.stroke()
-        # janelas da cidade
-        for x in range(35,max(36,w-360),180):
-            self.rounded(cr,x,28,135,75,6,(.055,.07,.16),(.35,.55,.9));
-            for bx in range(x+12,x+125,23):
-                for by in range(40,89,18):cr.set_source_rgba(1,.4,.75,.45 if (bx+by)%3 else .12); cr.rectangle(bx,by,9,7); cr.fill()
-        agents=self.room_agents(); positions=self.targets(w,h,agents)
-        # sala de reunião / pipeline
-        board_x=max(500,w-315); self.rounded(cr,board_x,25,280,110,10,(.08,.12,.18),(.35,.9,.85)); self.text(cr,"SALA DE REUNIÃO // PIPELINE",board_x+14,38,11,(.35,1,.85),True)
+        cache_key=("background",w,h)
+        if cache_key not in self.render_cache:self.render_cache={key:value for key,value in self.render_cache.items() if key[0]!="background"}; self.render_cache[cache_key]=self.background.scale_simple(w,h,GdkPixbuf.InterpType.NEAREST)
+        Gdk.cairo_set_source_pixbuf(cr,self.render_cache[cache_key],0,0); cr.paint()
+        # HUD translúcido sobre o quadro real da sala de reunião.
+        agents=self.room_agents(); positions=self.targets(w,h,agents); board_x=max(20,w-400); self.rounded(cr,board_x,28,365,105,12,(.035,.045,.09),(.25,1,.9)); self.text(cr,"PIPELINE OPERACIONAL // AO VIVO",board_x+16,40,11,(.35,1,.9),True)
         states={};
         for a in agents:states[a.get("state","ocioso")]=states.get(a.get("state","ocioso"),0)+1
         columns=[("BACKLOG",len(agents)),("FAZENDO",states.get("pensando",0)+states.get("digitando",0)),("REVISÃO",states.get("mensagem",0)),("OK",states.get("ocioso",0))]
         for i,(label,count) in enumerate(columns):
-            x=board_x+12+i*66; self.rounded(cr,x,65,58,52,5,(.12,.17,.24)); self.text(cr,label,x+4,72,7,(.7,.72,.9),True,50,Pango.Alignment.CENTER); self.text(cr,count,x+4,88,15,(1,.55,.8),True,50,Pango.Alignment.CENTER)
-        # mesas e personagens
+            x=board_x+14+i*85; self.rounded(cr,x,67,76,48,6,(.11,.14,.24)); self.text(cr,label,x+5,73,7,(.7,.72,.9),True,66,Pango.Alignment.CENTER); self.text(cr,count,x+5,89,15,(1,.55,.8),True,66,Pango.Alignment.CENTER)
+        # Personagens reais caminham sobre o cenário; o mobiliário permanece no bitmap.
         for agent,(tx,ty) in zip(agents,positions):
-            self.rounded(cr,tx-75,ty-48,150,72,8,(.27,.19,.32),(.45,.32,.62)); self.rounded(cr,tx+18,ty-39,43,29,4,(.055,.07,.12),(.35,.85,1)); cr.set_source_rgb(.35,.85,1); cr.rectangle(tx+24,ty-33,31,3); cr.fill()
-            actor=self.actors.get(agent["id"],{"x":tx,"y":ty}); moving=math.hypot(actor.get("tx",tx)-actor["x"],actor.get("ty",ty)-actor["y"])>2; self.draw_person(cr,agent,actor["x"]-42,actor["y"],moving)
+            actor=self.actors.get(agent["id"],{"x":tx,"y":ty}); moving=math.hypot(actor.get("tx",tx)-actor["x"],actor.get("ty",ty)-actor["y"])>2; self.draw_person(cr,agent,actor["x"],actor["y"],moving)
         if not agents:self.text(cr,"Esta sala ainda não tem agentes visíveis",60,210,18,(.65,.6,.8),True)
         return False
     def clicked(self,_widget,event):
@@ -158,7 +157,7 @@ class OfficeScene(Gtk.DrawingArea):
 class OfficeWindow(Gtk.Window):
     def __init__(self):
         super().__init__(title="Central de Agentes · Escritório 2D"); self.set_default_size(1380,840); self.maximize()
-        self.state={"panels":[],"agents":[]}; self.panel_id=None; self.selected_id=None; self.room_buttons={}; self.busy=False
+        self.state={"panels":[],"agents":[]}; self.panel_id=None; self.selected_id=None; self.room_buttons={}; self.busy=False; self.changing_room=False; self.scene_signature=None
         root=Gtk.Box(orientation=Gtk.Orientation.VERTICAL); self.add(root)
         top=Gtk.Box(spacing=8); top.get_style_context().add_class("office-top"); brand=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=0)
         title=Gtk.Label(label="PIXEL OPS // ESCRITÓRIO 2D",xalign=0); title.get_style_context().add_class("office-brand"); self.subtitle=Gtk.Label(label="Conectando à Central…",xalign=0); self.subtitle.get_style_context().add_class("office-subtitle"); brand.pack_start(title,False,False,0); brand.pack_start(self.subtitle,False,False,0); top.pack_start(brand,False,False,10)
@@ -188,7 +187,13 @@ class OfficeWindow(Gtk.Window):
             if leader:self.select_agent(leader["id"],redraw=False)
         heartbeat=time.time()-new.get("heartbeat",0); total=len([a for a in new.get("agents",[]) if a.get("status")!="encerrado"]); self.subtitle.set_text(f"{len(panels)} salas · {total} agentes conectados" if heartbeat<4 else "Central sem atualização")
         if self.selected_id:self.select_agent(self.selected_id,redraw=False)
-        self.scene.queue_draw(); return True
+        # O estado continua sendo lido a cada segundo, mas o cenário grande só é
+        # repintado quando algo visível muda. Em repouso o escritório custa quase zero.
+        signature=tuple((a.get("id"),a.get("panel"),a.get("status"),a.get("state"),a.get("detail")) for a in new.get("agents",[]))
+        signature+=(self.panel_id,)
+        if signature!=self.scene_signature:
+            self.scene_signature=signature; self.scene.queue_draw()
+        return True
     def rebuild_rooms(self):
         for child in list(self.rooms.get_children()):self.rooms.remove(child)
         self.room_buttons={}
@@ -196,10 +201,14 @@ class OfficeWindow(Gtk.Window):
             button=Gtk.ToggleButton(label=f"{panel.get('project','Projeto')}  ·  {panel.get('alive',0)} agentes"); button.get_style_context().add_class("room-tab"); button.set_active(panel.get("id")==self.panel_id); button.connect("clicked",self.change_room,panel.get("id")); self.rooms.pack_start(button,False,False,0); self.room_buttons[panel.get("id")]=button
         self.rooms.show_all()
     def change_room(self,button,panel_id):
-        if not button.get_active():button.set_active(True); return
+        if self.changing_room:return
+        if not button.get_active():
+            self.changing_room=True; button.set_active(True); self.changing_room=False; return
+        self.changing_room=True
         self.panel_id=panel_id; self.selected_id=None
         for pid,other in self.room_buttons.items():
             if pid!=panel_id:other.set_active(False)
+        self.changing_room=False
         leader=next((a for a in self.room_agents() if not a.get("parent") and "orquestr" in a.get("name","").lower()),None)
         if leader:self.select_agent(leader["id"])
         else:self.agent_name.set_text("Selecione um agente")
@@ -235,8 +244,7 @@ def main():
     css=Gtk.CssProvider(); css.load_from_data(CSS); Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(),css,Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
     window=OfficeWindow(); GLib.idle_add(lambda:(window.maximize(),False)[1])
     try:Gtk.main()
-    except KeyboardInterrupt:
-        if window.get_visible():window.destroy()
+    except KeyboardInterrupt:pass
     return 0
 
 if __name__=="__main__":raise SystemExit(main())
