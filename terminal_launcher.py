@@ -1640,6 +1640,26 @@ class TerminalPanel(Gtk.Box):
         else:self.deiconify(); self.present()
         entry["terminal"].grab_focus(); set_frame_label(entry["frame"],f"{entry['label']} • em foco")
         return {"ok":True,"id":entry["id"]}
+    def project_details(self):
+        """Snapshot sob demanda para o quadro da sala; nada é varrido no heartbeat."""
+        kanban=load_kanban(); project_area=kanban.get("projects",{}).get(self.project.id,{})
+        pipeline_id=project_area.get("active_pipeline","default"); pipeline=project_area.get("pipelines",{}).get(pipeline_id,{})
+        files=[]
+        for owner,path,modified,size in self.discover_artifacts(False)[:200]:
+            files.append({"owner":owner,"path":str(path),"name":path.name,"size":size,"modified":modified,"extension":path.suffix.lower()})
+        agents=[]
+        for entry in self.entries:
+            agents.append({"id":entry["id"],"name":entry.get("name",entry["profile"].name),"role":entry.get("role","Agente geral"),
+                "agent":entry["profile"].agent,"account":entry["profile"].name,"model":entry.get("model") or "automático",
+                "status":entry.get("status","ativo"),"branch":", ".join(worktree.get("branch","") for worktree in entry.get("worktrees") or [])})
+        context_file=ENV_CONTEXT_BASE/safe_name(self.project.id)/"contexto-ambiente.md"
+        return {"ok":True,"project":{"id":self.project.id,"name":self.project.name,"folders":list(self.project.folders),
+            "session_id":self.panel_id,"session_name":self.session_name,"cycle_left":max(0,int(self.cycle_deadline-time.monotonic())),
+            "artifact_folder":str(self.artifact_session_dir()),"context_file":str(context_file) if context_file.is_file() else "",
+            "objective":self.orchestration.get("objective",""),"policy":self.orchestration.get("policy","balanced"),
+            "cycle_minutes":self.cycle_minutes,"compact":bool(self.orchestration.get("compact",True))},
+            "pipeline":{"id":pipeline_id,"name":pipeline.get("name","Fluxo padrão"),"tasks":list(pipeline.get("tasks",[]))},
+            "files":files,"agents":agents}
     def encerrar_processo(self,entry,forte=False):
         pid=entry.get("pid")
         if not pid:return False
@@ -2075,7 +2095,7 @@ class MainWindow(Gtk.Window):
         agents=[]; panels=[]; live_events=[]
         for panel in list(self.panels):
             vivos=[e for e in panel.entries if e.get("status")!="encerrado"]
-            panels.append({"id":panel.panel_id,"project":panel.project.name,"directory":str(panel.directory),
+            panels.append({"id":panel.panel_id,"project":panel.project.name,"project_id":panel.project.id,"folders":list(panel.project.folders),"directory":str(panel.directory),
                            "title":panel.get_title(),"total":len(panel.entries),"alive":len(vivos),
                            "cycle_left":max(0,int(panel.cycle_deadline-time.monotonic())),
                            "tokens":sum(self.agent_tokens.get(e["id"],(0,""))[0] for e in panel.entries)})
@@ -2179,6 +2199,14 @@ class MainWindow(Gtk.Window):
             if panel is None: response={"ok":False,"error":erro}
             elif request.get("action")=="browser":
                 panel.browser_request(request,complete); deferred=True
+            elif request.get("action")=="project_details":
+                deferred=True
+                def read_project():
+                    try:result=panel.project_details()
+                    except Exception as error:
+                        traceback.print_exc(); result={"ok":False,"error":f"Não foi possível montar a visão do projeto: {error}"}
+                    GLib.idle_add(run_once,complete,result)
+                threading.Thread(target=read_project,daemon=True).start()
             elif request.get("action")=="task": response=self.kanban_request(panel,request)
             elif request.get("action")=="spawn": response=panel.spawn_request(request,self.profiles)
             elif request.get("action")=="report": response=panel.report_request(request)

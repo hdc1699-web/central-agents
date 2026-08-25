@@ -2,7 +2,7 @@
 """Escritório 2D leve: visualiza e conversa com agentes sem duplicar seus processos."""
 from __future__ import annotations
 
-import fcntl, json, math, os, random, socket, threading, time
+import fcntl, json, math, os, random, re, socket, subprocess, threading, time
 from pathlib import Path
 
 import gi
@@ -14,6 +14,9 @@ LOCK_FILE=Path(f"/tmp/central-agentes-escritorio-{os.getuid()}.lock")
 APP_DIR=Path(__file__).resolve().parent
 OFFICE_BACKGROUND=APP_DIR/"assets/office2d/cyber-office-v1.png"
 TEAM_SPRITES=APP_DIR/"assets/office2d/team-sprites-v1.png"
+KANBAN_FILE=Path.home()/".local/share/central-agentes/kanban.json"
+CONFIG_FILE=Path.home()/".config/central-agentes/estado.json"
+ARTIFACT_BASE=Path.home()/".local/share/central-agentes/arquivos"
 
 CSS=b"""
 window { background:#151323; color:#f8f8f2; }
@@ -37,6 +40,17 @@ window { background:#151323; color:#f8f8f2; }
 .send-button { background:#ff4fa3; border-radius:8px; color:#160b13; font-weight:bold; padding:9px 14px; }
 .focus-button { background:#30294a; border:1px solid #6f5caf; border-radius:8px; padding:8px; }
 .office-toast { color:#8be9fd; font-size:10px; }
+.hub-title { color:#f8f8f2; font-size:22px; font-weight:900; }
+.hub-subtitle { color:#8be9fd; font-size:10px; }
+.hub-metric { background:#242039; border:1px solid #514572; border-radius:10px; padding:13px; }
+.hub-metric-value { color:#50fa7b; font-size:20px; font-weight:900; }
+.hub-section { color:#bd93f9; font-size:11px; font-weight:900; letter-spacing:1px; }
+.hub-card { background:#242039; border:1px solid #514572; border-radius:9px; padding:10px; }
+.hub-card-title { color:#f8f8f2; font-size:11px; font-weight:bold; }
+.hub-card-text { color:#aaa2c4; font-size:9px; }
+.hub-column { background:#191625; border:1px solid #3b3455; border-radius:10px; padding:10px; }
+.hub-column-title { color:#8be9fd; font-size:11px; font-weight:900; }
+.hub-open { background:#30294a; border:1px solid #6654a3; border-radius:7px; padding:6px 10px; }
 """
 
 ROLE_COLORS={"orquestrador":(1,.45,.75),"arquitet":(.55,.45,1),"revisor":(1,.55,.25),
@@ -68,7 +82,7 @@ class OfficeScene(Gtk.DrawingArea):
         super().__init__(); self.window=window; self.set_hexpand(True); self.set_vexpand(True)
         self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK|Gdk.EventMask.POINTER_MOTION_MASK)
         self.connect("draw",self.draw); self.connect("button-press-event",self.clicked)
-        self.actors={}; self.hitboxes={}; self.flights=[]; self.seen_flights=set(); self.phase=0.; self.last=time.monotonic()
+        self.actors={}; self.hitboxes={}; self.board_rect=None; self.flights=[]; self.seen_flights=set(); self.phase=0.; self.last=time.monotonic()
         self.background=GdkPixbuf.Pixbuf.new_from_file(str(OFFICE_BACKGROUND)); self.sprite_sheet=GdkPixbuf.Pixbuf.new_from_file(str(TEAM_SPRITES)); self.render_cache={}
         # 8 FPS somente durante deslocamentos; parado, o heartbeat de 1 s redesenha a sala.
         # Assim três grades cheias não ganham um quarto consumidor constante de CPU.
@@ -169,7 +183,7 @@ class OfficeScene(Gtk.DrawingArea):
         if cache_key not in self.render_cache:self.render_cache={key:value for key,value in self.render_cache.items() if key[0]!="background"}; self.render_cache[cache_key]=self.background.scale_simple(w,h,GdkPixbuf.InterpType.NEAREST)
         Gdk.cairo_set_source_pixbuf(cr,self.render_cache[cache_key],0,0); cr.paint()
         # HUD translúcido sobre o quadro real da sala de reunião.
-        agents=self.room_agents(); positions=self.targets(w,h,agents); board_x=max(20,w-400); self.rounded(cr,board_x,28,365,105,12,(.035,.045,.09),(.25,1,.9)); self.text(cr,"PIPELINE OPERACIONAL // AO VIVO",board_x+16,40,11,(.35,1,.9),True)
+        agents=self.room_agents(); positions=self.targets(w,h,agents); board_x=max(20,w-400); self.board_rect=(board_x,28,365,105); self.rounded(cr,board_x,28,365,105,12,(.035,.045,.09),(.25,1,.9)); self.text(cr,"PIPELINE OPERACIONAL // AO VIVO",board_x+16,40,11,(.35,1,.9),True); self.text(cr,"CLIQUE PARA ABRIR O PROJECT HUB",board_x+16,118,7,(.55,.7,.9),True)
         states={};
         for a in agents:states[a.get("state","ocioso")]=states.get(a.get("state","ocioso"),0)+1
         columns=[("BACKLOG",len(agents)),("FAZENDO",states.get("pensando",0)+states.get("digitando",0)),("REVISÃO",states.get("mensagem",0)),("OK",states.get("ocioso",0))]
@@ -188,6 +202,9 @@ class OfficeScene(Gtk.DrawingArea):
         return False
     def clicked(self,_widget,event):
         if event.button!=1:return False
+        if self.board_rect:
+            x,y,w,h=self.board_rect
+            if x<=event.x<=x+w and y<=event.y<=y+h:self.window.open_project_hub(); return True
         for agent_id,(x,y,w,h) in self.hitboxes.items():
             if x<=event.x<=x+w and y<=event.y<=y+h:
                 self.window.select_agent(agent_id)
@@ -287,6 +304,86 @@ class OfficeWindow(Gtk.Window):
         if leader:self.select_agent(leader["id"])
         else:self.agent_name.set_text("Selecione um agente")
         self.scene.queue_draw()
+    def local_project_details(self):
+        """Compatibilidade com Centrais já abertas antes do Project Hub existir."""
+        panel=next((item for item in self.state.get("panels",[]) if item.get("id")==self.panel_id),{})
+        try:config=json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        except (OSError,ValueError):config={}
+        projects=config.get("projects",[]); project=next((item for item in projects if item.get("id")==panel.get("project_id")),None)
+        if not project:project=next((item for item in projects if item.get("name")==panel.get("project")),{})
+        project_id=panel.get("project_id") or project.get("id",""); name=panel.get("project") or project.get("name","Projeto")
+        folders=panel.get("folders") or project.get("folders") or [panel.get("directory","")]
+        try:kanban=json.loads(KANBAN_FILE.read_text(encoding="utf-8"))
+        except (OSError,ValueError):kanban={}
+        area=kanban.get("projects",{}).get(project_id,{}); pipeline_id=area.get("active_pipeline","default"); pipeline=area.get("pipelines",{}).get(pipeline_id,{})
+        slug=(re.sub(r"[^a-zA-Z0-9_-]+","-",name).strip("-")[:40] or "repo")
+        artifact_folder=ARTIFACT_BASE/f"{slug}-{project_id}"/str(self.panel_id); files=[]
+        if artifact_folder.is_dir():
+            try:
+                paths=sorted((path for path in artifact_folder.rglob("*") if path.is_file()),key=lambda path:path.stat().st_mtime,reverse=True)[:200]
+                for path in paths:
+                    stat=path.stat(); relative=path.relative_to(artifact_folder); files.append({"name":path.name,"path":str(path),"owner":relative.parts[0] if len(relative.parts)>1 else "Sessão","size":stat.st_size,"modified":stat.st_mtime,"extension":path.suffix.lower()})
+            except OSError:pass
+        agents=[{"id":agent.get("id"),"name":agent.get("name"),"role":agent.get("role"),"agent":agent.get("agent"),"account":agent.get("account"),"model":agent.get("model") or "automático","status":agent.get("status"),"branch":agent.get("branch","")} for agent in self.room_agents()]
+        return {"ok":True,"project":{"id":project_id,"name":name,"folders":folders,"session_id":self.panel_id,
+            "session_name":panel.get("title","Sessão"),"cycle_left":panel.get("cycle_left",0),"artifact_folder":str(artifact_folder),
+            "objective":"","policy":"","cycle_minutes":0,"compact":True,"context_file":""},
+            "pipeline":{"id":pipeline_id,"name":pipeline.get("name","Fluxo padrão"),"tasks":pipeline.get("tasks",[])},"files":files,"agents":agents}
+    @staticmethod
+    def open_path(path):
+        try:subprocess.Popen(["xdg-open",str(path)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+        except OSError:pass
+    @staticmethod
+    def scroll_page(child,horizontal=False):
+        scroll=Gtk.ScrolledWindow(); scroll.set_policy(Gtk.PolicyType.AUTOMATIC if horizontal else Gtk.PolicyType.NEVER,Gtk.PolicyType.AUTOMATIC); scroll.add(child); return scroll
+    def hub_label(self,text,style="hub-card-text",wrap=True):
+        label=Gtk.Label(label=str(text or "—"),xalign=0); label.set_line_wrap(wrap); label.set_selectable(True); label.get_style_context().add_class(style); return label
+    def populate_project_hub(self,holder,result):
+        for child in list(holder.get_children()):holder.remove(child)
+        if not result.get("ok"):
+            holder.pack_start(self.hub_label(result.get("error","Não foi possível carregar o projeto."),"hub-card-title"),False,False,20); holder.show_all(); return False
+        project=result.get("project",{}); tasks=result.get("pipeline",{}).get("tasks",[]); files=result.get("files",[]); agents=result.get("agents",[])
+        notebook=Gtk.Notebook(); holder.pack_start(notebook,True,True,0)
+        # Visão geral
+        overview=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=14,margin=18); metrics=Gtk.Box(spacing=10)
+        for value,caption in ((len(agents),"agentes"),(len([task for task in tasks if task.get('stage')!='done']),"demandas abertas"),(len(files),"arquivos"),(f"{max(0,int(project.get('cycle_left',0)))//60} min","ciclo restante")):
+            card=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=4); card.set_hexpand(True); card.get_style_context().add_class("hub-metric"); card.pack_start(self.hub_label(value,"hub-metric-value"),False,False,0); card.pack_start(self.hub_label(caption),False,False,0); metrics.pack_start(card,True,True,0)
+        overview.pack_start(metrics,False,False,0); overview.pack_start(self.hub_label("OBJETIVO E OPERAÇÃO","hub-section"),False,False,0); overview.pack_start(self.hub_label(project.get("objective") or "Objetivo informado diretamente ao Orquestrador."),False,False,0)
+        overview.pack_start(self.hub_label(f"Sessão: {project.get('session_name','Sessão')}  ·  Política: {project.get('policy') or 'configuração atual'}  ·  Comunicação compacta: {'sim' if project.get('compact') else 'não'}"),False,False,0)
+        overview.pack_start(self.hub_label("PASTAS DO AMBIENTE","hub-section"),False,False,0)
+        for folder in project.get("folders",[]):overview.pack_start(self.hub_label(folder),False,False,0)
+        if project.get("context_file"):overview.pack_start(self.hub_label(f"Contexto persistente: {project['context_file']}"),False,False,0)
+        notebook.append_page(self.scroll_page(overview),Gtk.Label(label="Visão geral"))
+        # Pipeline
+        board=Gtk.Box(spacing=12,margin=14); stages=(("backlog","BACKLOG"),("ready","PRONTO"),("doing","EM ANDAMENTO"),("review","REVISÃO"),("done","CONCLUÍDO"))
+        for stage_id,title in stages:
+            column=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=8); column.set_size_request(235,-1); column.get_style_context().add_class("hub-column"); matches=[task for task in tasks if task.get("stage","backlog")==stage_id]; column.pack_start(self.hub_label(f"{title}   {len(matches)}","hub-column-title"),False,False,0)
+            for task in matches:
+                card=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=5); card.get_style_context().add_class("hub-card"); card.pack_start(self.hub_label(task.get("title","Sem título"),"hub-card-title"),False,False,0); card.pack_start(self.hub_label(task.get("description","")),False,False,0); card.pack_start(self.hub_label(f"● {task.get('assignee') or 'Sem responsável'}  ·  {task.get('id','')}"),False,False,0); column.pack_start(card,False,False,0)
+            board.pack_start(column,False,False,0)
+        notebook.append_page(self.scroll_page(board,True),Gtk.Label(label=f"Pipeline · {len(tasks)}"))
+        # Arquivos
+        file_box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=7,margin=14); file_box.pack_start(self.hub_label(f"REPOSITÓRIO DA SESSÃO  ·  {project.get('artifact_folder','')}","hub-section"),False,False,0)
+        if not files:file_box.pack_start(self.hub_label("Nenhuma entrega publicada nesta sessão."),False,False,12)
+        for item in files:
+            row=Gtk.Box(spacing=10); row.get_style_context().add_class("hub-card"); icon=Gtk.Label(label="▧"); name_box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=2); name_box.pack_start(self.hub_label(item.get("name"),"hub-card-title"),False,False,0); name_box.pack_start(self.hub_label(f"{item.get('owner','Sessão')}  ·  {int(item.get('size',0))/1024:.1f} KB  ·  {item.get('path','')}"),False,False,0); open_button=Gtk.Button(label="Abrir"); open_button.get_style_context().add_class("hub-open"); open_button.connect("clicked",lambda _button,path=item.get("path",""):self.open_path(path)); row.pack_start(icon,False,False,0); row.pack_start(name_box,True,True,0); row.pack_end(open_button,False,False,0); file_box.pack_start(row,False,False,0)
+        notebook.append_page(self.scroll_page(file_box),Gtk.Label(label=f"Arquivos · {len(files)}"))
+        # Equipe
+        team=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=8,margin=14)
+        for agent in agents:
+            row=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=3); row.get_style_context().add_class("hub-card"); row.pack_start(self.hub_label(f"{agent.get('name')}  ·  {agent.get('status','ativo').upper()}","hub-card-title"),False,False,0); row.pack_start(self.hub_label(f"{agent.get('role')}  ·  {agent.get('agent','').upper()} / {agent.get('model')}  ·  conta {agent.get('account')}"),False,False,0); row.pack_start(self.hub_label(agent.get("branch") or "Sem branch isolada"),False,False,0); team.pack_start(row,False,False,0)
+        notebook.append_page(self.scroll_page(team),Gtk.Label(label=f"Equipe · {len(agents)}")); holder.show_all(); return False
+    def open_project_hub(self):
+        panel=next((item for item in self.state.get("panels",[]) if item.get("id")==self.panel_id),{})
+        dialog=Gtk.Dialog(title=f"Project Hub · {panel.get('project','Projeto')}",transient_for=self,modal=True,destroy_with_parent=True); dialog.set_default_size(1240,780); dialog.add_button("Fechar",Gtk.ResponseType.CLOSE); dialog.connect("response",lambda widget,_response:widget.destroy())
+        content=dialog.get_content_area(); header=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=3,margin=16); header.pack_start(self.hub_label(panel.get("project","Projeto"),"hub-title"),False,False,0); header.pack_start(self.hub_label("Visão operacional completa da sala · carregada somente ao abrir","hub-subtitle"),False,False,0); content.pack_start(header,False,False,0); holder=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,margin=8); spinner=Gtk.Spinner(); spinner.start(); holder.pack_start(spinner,True,False,30); content.pack_start(holder,True,True,0); dialog.show_all()
+        path=Path(self.state.get("socket",f"/tmp/central-agentes-{os.getuid()}.sock"))
+        def load():
+            try:result=talk(path,{"action":"project_details","panel":self.panel_id},timeout=12)
+            except (OSError,ValueError):result={"ok":False}
+            if not result.get("ok"):result=self.local_project_details()
+            GLib.idle_add(self.populate_project_hub,holder,result)
+        threading.Thread(target=load,daemon=True).start()
     def select_agent(self,agent_id,redraw=True):
         agent=next((a for a in self.state.get("agents",[]) if a.get("id")==agent_id),None)
         if not agent:return
