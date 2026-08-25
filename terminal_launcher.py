@@ -2162,7 +2162,8 @@ class MainWindow(Gtk.Window):
             try:SOCKET_PATH.unlink(missing_ok=True)
             except OSError:pass
     def sessions_page(self):
-        page=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=12,margin=18); page.get_style_context().add_class("page-surface"); row=Gtk.Box(spacing=8); row.get_style_context().add_class("section-toolbar")
+        viewport=Gtk.ScrolledWindow(); viewport.set_policy(Gtk.PolicyType.NEVER,Gtk.PolicyType.AUTOMATIC); viewport.get_style_context().add_class("configuration-viewport")
+        page=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=12,margin=18); page.get_style_context().add_class("page-surface"); viewport.add(page); row=Gtk.Box(spacing=8); row.get_style_context().add_class("section-toolbar")
         self.project_combo=Gtk.ComboBoxText(); self.reload_projects()
         self.project_combo.connect("changed",self.project_changed)
         row.pack_start(Gtk.Label(label="Workspace"),False,False,0); row.pack_start(self.project_combo,True,True,0); page.pack_start(row,False,False,0)
@@ -2187,9 +2188,11 @@ class MainWindow(Gtk.Window):
         personas_button=Gtk.Button(label="Personas…"); personas_button.set_tooltip_text("Criar ou instalar System Prompts da comunidade"); personas_button.connect("clicked",self.manage_personas); bar.pack_start(personas_button,False,False,0)
         skins_button=Gtk.Button(label="Visuais…"); skins_button.set_tooltip_text("Aparência dos mascotes"); skins_button.connect("clicked",self.manage_skins); bar.pack_start(skins_button,False,False,0)
         self.terminal_count_label=Gtk.Label(xalign=0); self.terminal_count_label.get_style_context().add_class("section-note"); bar.pack_start(self.terminal_count_label,True,True,8); left.pack_start(bar,False,False,0)
-        self.session_list=Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE); self.session_list.set_activate_on_single_click(True); self.session_list.set_row_spacing(10); self.session_list.set_column_spacing(10); self.session_list.set_min_children_per_line(1); self.session_list.set_max_children_per_line(4); self.session_list.get_style_context().add_class("agent-card-grid")
+        self.session_list=Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE); self.session_list.set_activate_on_single_click(True); self.session_list.set_homogeneous(True); self.session_list.set_row_spacing(10); self.session_list.set_column_spacing(10); self.session_list.set_min_children_per_line(1); self.session_list.set_max_children_per_line(4); self.session_list.get_style_context().add_class("agent-card-grid")
         self.session_list.connect("child-activated",lambda _flow,child:self.edit_session_dialog(child._central_spec) if hasattr(child,"_central_spec") else None)
-        scroll=Gtk.ScrolledWindow(); scroll.get_style_context().add_class("agents-scroll"); scroll.set_policy(Gtk.PolicyType.NEVER,Gtk.PolicyType.AUTOMATIC); scroll.add(self.session_list); left.pack_start(scroll,True,True,0)
+        # A grade precisa declarar sua altura natural. Um ScrolledWindow aninhado era comprimido
+        # até quase zero quando a lista de sessões também estava visível.
+        left.pack_start(self.session_list,False,False,0)
         launch_row=Gtk.Box(spacing=8); self.session_name_entry=Gtk.Entry(); self.session_name_entry.set_placeholder_text("Nome desta sessão (ex.: Sessão 2 · tarde)"); self.session_name_entry.set_hexpand(True)
         launch_row.pack_start(self.session_name_entry,True,True,0)
         launch=Gtk.Button(label="＋ Abrir nova sessão"); launch.set_tooltip_text("Abre um novo painel dividido; sessões já abertas continuam rodando"); launch.get_style_context().add_class("suggested-action"); launch.connect("clicked",self.launch); launch_row.pack_start(launch,False,False,0)
@@ -2199,7 +2202,7 @@ class MainWindow(Gtk.Window):
         sessions_note=Gtk.Label(xalign=0,label="Cada sessão preserva seus próprios agentes, worktrees e histórico. Abra quantas quiser.")
         sessions_note.set_line_wrap(True); sessions_note.get_style_context().add_class("section-note"); sessions_box.pack_start(sessions_note,False,False,0)
         self.sessions_list_box=Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE); self.sessions_list_box.get_style_context().add_class("agents-scroll")
-        sessions_scroll=Gtk.ScrolledWindow(); sessions_scroll.set_min_content_height(265); sessions_scroll.set_policy(Gtk.PolicyType.NEVER,Gtk.PolicyType.AUTOMATIC); sessions_scroll.add(self.sessions_list_box)
+        sessions_scroll=Gtk.ScrolledWindow(); sessions_scroll.set_min_content_height(220); sessions_scroll.set_policy(Gtk.PolicyType.NEVER,Gtk.PolicyType.AUTOMATIC); sessions_scroll.add(self.sessions_list_box)
         sessions_box.pack_start(sessions_scroll,True,True,0); sessions_frame.add(sessions_box); left.pack_start(sessions_frame,False,False,0)
         summary=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=12); summary.get_style_context().add_class("summary-card"); heading=Gtk.Label(label="RESUMO DA GRADE",xalign=0); heading.get_style_context().add_class("summary-heading"); summary.pack_start(heading,False,False,0)
         metrics=Gtk.Grid(column_spacing=10,row_spacing=10); metrics.set_column_homogeneous(True); metrics.set_hexpand(True); self.summary_active=Gtk.Label(); self.summary_paused=Gtk.Label(); self.summary_cycle=Gtk.Label(); self.summary_accounts=Gtk.Label()
@@ -2216,7 +2219,7 @@ class MainWindow(Gtk.Window):
         else:
             for agent in ("claude","codex"):self.add_session(agent)
         self.refresh_sessions_list(); self.refresh_grid_summary()
-        return page
+        return viewport
     def refresh_grid_summary(self):
         if not hasattr(self,"summary_active"):return
         active=[s for s in self.session_specs if s["enabled"].get_active()]; paused=len(self.session_specs)-len(active); accounts=[]
@@ -2468,8 +2471,8 @@ class MainWindow(Gtk.Window):
                 self.last_project=updated.id; self.reload_projects(); self.persist_state()
         dlg.destroy()
     def add_session(self,agent,saved=None):
-        saved=saved or {}; row=Gtk.FlowBoxChild(); row.get_style_context().add_class("agent-card-grid-child")
-        outer=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=9,margin=12); outer.set_size_request(248,218); outer.get_style_context().add_class("agent-card"); outer.get_style_context().add_class("agent-compact-card"); outer.get_style_context().add_class(f"agent-{agent}")
+        saved=saved or {}; row=Gtk.FlowBoxChild(); row.set_hexpand(False); row.get_style_context().add_class("agent-card-grid-child")
+        outer=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=9,margin=12); outer.set_size_request(248,218); outer.set_hexpand(False); outer.get_style_context().add_class("agent-card"); outer.get_style_context().add_class("agent-compact-card"); outer.get_style_context().add_class(f"agent-{agent}")
         combo=Gtk.ComboBoxText()
         for i,p in enumerate(self.profiles):
             if p.agent==agent:combo.append(str(i),p.name)
@@ -2506,11 +2509,11 @@ class MainWindow(Gtk.Window):
         browser_access.get_style_context().add_class("browser-mode")
         new_account=Gtk.Button(label="＋ Adicionar conta"); new_account.get_style_context().add_class("card-action"); new_account.connect("clicked",self.add_profile_for_agent,agent,combo)
         header.pack_start(badge,False,False,0); header.pack_start(provider_label,True,True,0); header.pack_end(status,False,False,0)
-        card_name=Gtk.Label(xalign=0); card_name.set_ellipsize(Pango.EllipsizeMode.END); card_name.get_style_context().add_class("agent-card-name")
-        card_role=Gtk.Label(xalign=0); card_role.set_line_wrap(True); card_role.set_lines(2); card_role.set_ellipsize(Pango.EllipsizeMode.END); card_role.get_style_context().add_class("agent-card-role")
-        card_account=Gtk.Label(xalign=0); card_account.set_ellipsize(Pango.EllipsizeMode.END); card_account.get_style_context().add_class("agent-card-meta")
-        card_model=Gtk.Label(xalign=0); card_model.set_ellipsize(Pango.EllipsizeMode.END); card_model.get_style_context().add_class("agent-card-meta")
-        card_persona=Gtk.Label(xalign=0); card_persona.set_ellipsize(Pango.EllipsizeMode.END); card_persona.get_style_context().add_class("agent-card-meta")
+        card_name=Gtk.Label(xalign=0); card_name.set_max_width_chars(27); card_name.set_ellipsize(Pango.EllipsizeMode.END); card_name.get_style_context().add_class("agent-card-name")
+        card_role=Gtk.Label(xalign=0); card_role.set_max_width_chars(34); card_role.set_line_wrap(True); card_role.set_lines(2); card_role.set_ellipsize(Pango.EllipsizeMode.END); card_role.get_style_context().add_class("agent-card-role")
+        card_account=Gtk.Label(xalign=0); card_account.set_max_width_chars(34); card_account.set_ellipsize(Pango.EllipsizeMode.END); card_account.get_style_context().add_class("agent-card-meta")
+        card_model=Gtk.Label(xalign=0); card_model.set_max_width_chars(34); card_model.set_ellipsize(Pango.EllipsizeMode.END); card_model.get_style_context().add_class("agent-card-meta")
+        card_persona=Gtk.Label(xalign=0); card_persona.set_max_width_chars(34); card_persona.set_ellipsize(Pango.EllipsizeMode.END); card_persona.get_style_context().add_class("agent-card-meta")
         flags=Gtk.Label(xalign=0); flags.get_style_context().add_class("agent-card-flags")
         hint=Gtk.Label(label="Clique para configurar",xalign=0); hint.get_style_context().add_class("agent-card-hint")
         outer.pack_start(header,False,False,0); outer.pack_start(card_name,False,False,0); outer.pack_start(card_role,False,False,0); outer.pack_start(card_account,False,False,0); outer.pack_start(card_model,False,False,0); outer.pack_start(card_persona,False,False,0); outer.pack_end(hint,False,False,0); outer.pack_end(flags,False,False,0)
@@ -2777,7 +2780,9 @@ class MainWindow(Gtk.Window):
 def main():
     css=Gtk.CssProvider(); css.load_from_path(str(DATA_DIR/"theme.css"))
     Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(),css,Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
-    window=MainWindow(); window.connect("destroy",Gtk.main_quit); window.show_all()
+    window=MainWindow(); window.connect("destroy",Gtk.main_quit); window.maximize(); window.show_all()
+    # Alguns gerenciadores ignoram o pedido feito antes do primeiro frame; repita no idle.
+    GLib.idle_add(lambda:(window.maximize(),False)[1])
     try:Gtk.main()
     except KeyboardInterrupt:
         # Ctrl+C é encerramento solicitado pelo usuário, não erro da aplicação.
