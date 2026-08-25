@@ -1193,8 +1193,9 @@ class TerminalPanel(Gtk.Box):
         term.set_size(24,6); term.set_size_request(80,60); term.set_hexpand(True); term.set_vexpand(True)
         foreground=Gdk.RGBA(); foreground.parse("#f8f8f2"); background=Gdk.RGBA(); background.parse("#191a21"); cursor=Gdk.RGBA(); cursor.parse("#ff79c6"); bold=Gdk.RGBA(); bold.parse("#8be9fd")
         term.set_colors(foreground,background,[]); term.set_color_cursor(cursor); term.set_color_bold(bold)
-        term.set_tooltip_text("Ctrl+V/Ctrl+Shift+V cola texto; imagens são salvas e têm o caminho colado")
+        term.set_tooltip_text("Ctrl+V/Ctrl+Shift+V ou botão direito cola texto; prints são salvos e têm o caminho colado")
         term.connect("key-press-event",self.paste_clipboard)
+        term.connect("button-press-event",self.terminal_context_menu)
         config_dir=account_dir(profile)  # nunca o valor cru do perfil: o cwd aqui é a pasta do projeto (incidente 18/08/2026)
         skin_id=skin_store.get(skin_id or self.orchestration.get("mascot_skin","classic"))["id"]
         camada,controlador=mascote.envolver(term,skin_id)  # skin pertence ao agente, não à grade
@@ -1367,6 +1368,9 @@ class TerminalPanel(Gtk.Box):
         ctrl=bool(event.state&Gdk.ModifierType.CONTROL_MASK)
         shift=bool(event.state&Gdk.ModifierType.SHIFT_MASK)
         if not ctrl or key not in ("v","V") or (key=="V" and not shift):return False
+        return self.paste_clipboard_content(terminal)
+    def paste_clipboard_content(self,terminal):
+        """Cola texto ou materializa um print e cola seu caminho no terminal."""
         clipboard=Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
         if clipboard.wait_is_image_available():
             image=clipboard.wait_for_image()
@@ -1388,6 +1392,16 @@ class TerminalPanel(Gtk.Box):
         # feed_child cru mandava texto multilinha como uma sequencia de Enters, e cada quebra de
         # linha submetia um pedaco do prompt para o agente
         terminal.paste_clipboard()
+        return True
+    def terminal_context_menu(self,terminal,event):
+        if event.button!=Gdk.BUTTON_SECONDARY:return False
+        terminal.grab_focus()
+        menu=Gtk.Menu(); paste=Gtk.MenuItem(label="Colar")
+        paste.set_tooltip_text("Para prints, salva a imagem e cola o caminho do arquivo")
+        paste.connect("activate",lambda _item:self.paste_clipboard_content(terminal)); menu.append(paste)
+        copy=Gtk.MenuItem(label="Copiar seleção"); copy.set_sensitive(bool(terminal.get_has_selection()))
+        copy.connect("activate",lambda _item:terminal.copy_clipboard_format(Vte.Format.TEXT)); menu.append(copy)
+        menu.show_all(); menu.connect("deactivate",lambda widget:widget.destroy()); menu.popup_at_pointer(event)
         return True
     def agent_exited(self,_terminal,status,entry):
         entry["status"]="encerrado"; set_frame_label(entry["frame"],f"{entry['label']} • encerrado ({status})")
