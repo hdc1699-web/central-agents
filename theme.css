@@ -621,6 +621,20 @@ window.theme-inferno tooltip { background: #090200; border-color: #ff6a00; }
 .agents-scroll { border-top: 1px solid #343746; }
 list row.agent-row { margin: 5px 2px; }
 .agent-card { padding: 12px 14px; }
+.agent-card-grid { padding: 10px 2px 14px; background: transparent; }
+.agent-card-grid-child { padding: 0; background: transparent; }
+.agent-card-grid-child:selected { background: transparent; }
+.agent-compact-card { border-radius: 12px; border-top: 1px solid alpha(@foreground, .10); border-right: 1px solid alpha(@foreground, .10); border-bottom: 1px solid alpha(@foreground, .10); }
+.agent-card-grid-child:hover .agent-compact-card { background: alpha(@foreground, .055); border-top-color: alpha(@foreground, .22); border-right-color: alpha(@foreground, .22); border-bottom-color: alpha(@foreground, .22); }
+.agent-card-name { font-size: 17px; font-weight: 800; margin-top: 4px; }
+.agent-card-role { font-size: 12px; opacity: .82; min-height: 36px; }
+.agent-card-meta { font-family: monospace; font-size: 10px; opacity: .68; }
+.agent-card-flags { font-size: 9px; font-weight: 800; letter-spacing: 1px; opacity: .85; }
+.agent-card-hint { font-size: 10px; opacity: .58; }
+.environment-session-card { min-height: 105px; padding: 14px 16px; border-radius: 10px; border: 1px solid alpha(@foreground, .13); background: alpha(@foreground, .035); }
+.environment-session-title { font-size: 14px; font-weight: 800; }
+.environment-session-live { color: @green; font-size: 9px; font-weight: 800; letter-spacing: 1px; }
+.environment-session-saved { color: @purple; font-size: 9px; font-weight: 800; letter-spacing: 1px; }
 .agent-badge { min-width: 30px; min-height: 30px; padding: 3px; margin-right: 4px; }
 .agent-provider { padding-left: 2px; }
 .field-caption { padding: 1px 2px 2px; }

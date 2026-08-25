@@ -2187,7 +2187,9 @@ class MainWindow(Gtk.Window):
         personas_button=Gtk.Button(label="Personas…"); personas_button.set_tooltip_text("Criar ou instalar System Prompts da comunidade"); personas_button.connect("clicked",self.manage_personas); bar.pack_start(personas_button,False,False,0)
         skins_button=Gtk.Button(label="Visuais…"); skins_button.set_tooltip_text("Aparência dos mascotes"); skins_button.connect("clicked",self.manage_skins); bar.pack_start(skins_button,False,False,0)
         self.terminal_count_label=Gtk.Label(xalign=0); self.terminal_count_label.get_style_context().add_class("section-note"); bar.pack_start(self.terminal_count_label,True,True,8); left.pack_start(bar,False,False,0)
-        self.session_list=Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE); scroll=Gtk.ScrolledWindow(); scroll.get_style_context().add_class("agents-scroll"); scroll.add(self.session_list); left.pack_start(scroll,True,True,0)
+        self.session_list=Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE); self.session_list.set_activate_on_single_click(True); self.session_list.set_row_spacing(10); self.session_list.set_column_spacing(10); self.session_list.set_min_children_per_line(1); self.session_list.set_max_children_per_line(4); self.session_list.get_style_context().add_class("agent-card-grid")
+        self.session_list.connect("child-activated",lambda _flow,child:self.edit_session_dialog(child._central_spec) if hasattr(child,"_central_spec") else None)
+        scroll=Gtk.ScrolledWindow(); scroll.get_style_context().add_class("agents-scroll"); scroll.set_policy(Gtk.PolicyType.NEVER,Gtk.PolicyType.AUTOMATIC); scroll.add(self.session_list); left.pack_start(scroll,True,True,0)
         launch_row=Gtk.Box(spacing=8); self.session_name_entry=Gtk.Entry(); self.session_name_entry.set_placeholder_text("Nome desta sessão (ex.: Sessão 2 · tarde)"); self.session_name_entry.set_hexpand(True)
         launch_row.pack_start(self.session_name_entry,True,True,0)
         launch=Gtk.Button(label="＋ Abrir nova sessão"); launch.set_tooltip_text("Abre um novo painel dividido; sessões já abertas continuam rodando"); launch.get_style_context().add_class("suggested-action"); launch.connect("clicked",self.launch); launch_row.pack_start(launch,False,False,0)
@@ -2197,7 +2199,7 @@ class MainWindow(Gtk.Window):
         sessions_note=Gtk.Label(xalign=0,label="Cada sessão preserva seus próprios agentes, worktrees e histórico. Abra quantas quiser.")
         sessions_note.set_line_wrap(True); sessions_note.get_style_context().add_class("section-note"); sessions_box.pack_start(sessions_note,False,False,0)
         self.sessions_list_box=Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE); self.sessions_list_box.get_style_context().add_class("agents-scroll")
-        sessions_scroll=Gtk.ScrolledWindow(); sessions_scroll.set_min_content_height(160); sessions_scroll.set_policy(Gtk.PolicyType.NEVER,Gtk.PolicyType.AUTOMATIC); sessions_scroll.add(self.sessions_list_box)
+        sessions_scroll=Gtk.ScrolledWindow(); sessions_scroll.set_min_content_height(265); sessions_scroll.set_policy(Gtk.PolicyType.NEVER,Gtk.PolicyType.AUTOMATIC); sessions_scroll.add(self.sessions_list_box)
         sessions_box.pack_start(sessions_scroll,True,True,0); sessions_frame.add(sessions_box); left.pack_start(sessions_frame,False,False,0)
         summary=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=12); summary.get_style_context().add_class("summary-card"); heading=Gtk.Label(label="RESUMO DA GRADE",xalign=0); heading.get_style_context().add_class("summary-heading"); summary.pack_start(heading,False,False,0)
         metrics=Gtk.Grid(column_spacing=10,row_spacing=10); metrics.set_column_homogeneous(True); metrics.set_hexpand(True); self.summary_active=Gtk.Label(); self.summary_paused=Gtk.Label(); self.summary_cycle=Gtk.Label(); self.summary_accounts=Gtk.Label()
@@ -2252,17 +2254,19 @@ class MainWindow(Gtk.Window):
         if not live and not saved:
             empty=Gtk.Label(label="Nenhuma sessão aberta ou salva ainda. Abra uma sessão nova acima.",margin=10); empty.set_line_wrap(True); self.sessions_list_box.add(empty)
         for panel in live:
-            row=Gtk.ListBoxRow(); card=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=4,margin=8); card.get_style_context().add_class("agent-card")
-            ativos=sum(1 for e in panel.entries if e.get("status")not in("encerrado",)); title=Gtk.Label(label=f"●  {panel.session_name}",xalign=0); title.get_style_context().add_class("summary-heading"); card.pack_start(title,False,False,0)
-            info=Gtk.Label(label=f"{ativos}/{len(panel.entries)} agente(s) ativo(s) · ciclo {panel.cycle_minutes} min",xalign=0); info.get_style_context().add_class("section-note"); card.pack_start(info,False,False,0)
-            actions=Gtk.Box(spacing=6); open_button=Gtk.Button(label="Abrir"); open_button.connect("clicked",lambda _b,p=panel:self.show_panel(p)); actions.pack_start(open_button,False,False,0)
-            close_button=Gtk.Button(label="Encerrar"); close_button.get_style_context().add_class("danger-action"); close_button.connect("clicked",lambda _b,p=panel:self.close_session(p)); actions.pack_start(close_button,False,False,0)
+            row=Gtk.ListBoxRow(); card=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=9,margin=10); card.get_style_context().add_class("environment-session-card")
+            ativos=sum(1 for e in panel.entries if e.get("status")not in("encerrado",)); top=Gtk.Box(spacing=8)
+            title=Gtk.Label(label=panel.session_name,xalign=0); title.set_ellipsize(Pango.EllipsizeMode.END); title.get_style_context().add_class("environment-session-title")
+            state=Gtk.Label(label="● EM EXECUÇÃO"); state.get_style_context().add_class("environment-session-live"); top.pack_start(title,True,True,0); top.pack_end(state,False,False,0); card.pack_start(top,False,False,0)
+            info=Gtk.Label(label=f"{ativos} de {len(panel.entries)} agentes ativos   •   ciclo de {panel.cycle_minutes} min   •   sessão independente",xalign=0); info.set_line_wrap(True); info.get_style_context().add_class("section-note"); card.pack_start(info,False,False,0)
+            actions=Gtk.Box(spacing=7); open_button=Gtk.Button(label="Abrir painel"); open_button.get_style_context().add_class("suggested-action"); open_button.connect("clicked",lambda _b,p=panel:self.show_panel(p)); actions.pack_start(open_button,False,False,0)
+            close_button=Gtk.Button(label="Encerrar e salvar"); close_button.get_style_context().add_class("danger-action"); close_button.connect("clicked",lambda _b,p=panel:self.close_session(p)); actions.pack_start(close_button,False,False,0)
             card.pack_start(actions,False,False,0); row.add(card); self.sessions_list_box.add(row)
         for saved_session in saved:
-            row=Gtk.ListBoxRow(); card=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=4,margin=8); card.get_style_context().add_class("agent-card"); card.get_style_context().add_class("agent-disabled")
+            row=Gtk.ListBoxRow(); card=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=9,margin=10); card.get_style_context().add_class("environment-session-card"); card.get_style_context().add_class("agent-disabled")
             when=time.strftime("%d/%m %H:%M",time.localtime(saved_session.get("saved_at",0)))
-            title=Gtk.Label(label=f"○  {saved_session.get('session_name','Sessão')}",xalign=0); title.get_style_context().add_class("summary-heading"); card.pack_start(title,False,False,0)
-            info=Gtk.Label(label=f"encerrada · salva em {when} · {len(saved_session.get('agents',[]))} agente(s) · {saved_session.get('open_tasks',0)} demanda(s) aberta(s)",xalign=0); info.set_line_wrap(True); info.get_style_context().add_class("section-note"); card.pack_start(info,False,False,0)
+            top=Gtk.Box(spacing=8); title=Gtk.Label(label=saved_session.get('session_name','Sessão'),xalign=0); title.set_ellipsize(Pango.EllipsizeMode.END); title.get_style_context().add_class("environment-session-title"); state=Gtk.Label(label="○ CHECKPOINT"); state.get_style_context().add_class("environment-session-saved"); top.pack_start(title,True,True,0); top.pack_end(state,False,False,0); card.pack_start(top,False,False,0)
+            info=Gtk.Label(label=f"Salva em {when}   •   {len(saved_session.get('agents',[]))} agentes   •   {saved_session.get('open_tasks',0)} demandas abertas",xalign=0); info.set_line_wrap(True); info.get_style_context().add_class("section-note"); card.pack_start(info,False,False,0)
             actions=Gtk.Box(spacing=6); resume_button=Gtk.Button(label="Retomar em nova sessão"); resume_button.get_style_context().add_class("suggested-action"); resume_button.connect("clicked",lambda _b,s=saved_session:self.resume_session(s)); actions.pack_start(resume_button,False,False,0)
             delete_button=Gtk.Button(label="Excluir"); delete_button.get_style_context().add_class("danger-action"); delete_button.connect("clicked",lambda _b,s=saved_session:self.discard_saved_session(s)); actions.pack_start(delete_button,False,False,0)
             card.pack_start(actions,False,False,0); row.add(card); self.sessions_list_box.add(row)
@@ -2464,8 +2468,8 @@ class MainWindow(Gtk.Window):
                 self.last_project=updated.id; self.reload_projects(); self.persist_state()
         dlg.destroy()
     def add_session(self,agent,saved=None):
-        saved=saved or {}; row=Gtk.ListBoxRow(); row.get_style_context().add_class("agent-row")
-        outer=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=10); outer.get_style_context().add_class("agent-card"); outer.get_style_context().add_class(f"agent-{agent}")
+        saved=saved or {}; row=Gtk.FlowBoxChild(); row.get_style_context().add_class("agent-card-grid-child")
+        outer=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=9,margin=12); outer.set_size_request(248,218); outer.get_style_context().add_class("agent-card"); outer.get_style_context().add_class("agent-compact-card"); outer.get_style_context().add_class(f"agent-{agent}")
         combo=Gtk.ComboBoxText()
         for i,p in enumerate(self.profiles):
             if p.agent==agent:combo.append(str(i),p.name)
@@ -2500,31 +2504,71 @@ class MainWindow(Gtk.Window):
         inferred=bool(re.search(r"front|full.?stack|qa|design",saved.get("name","")+" "+saved.get("role",""),re.I))
         browser_access.set_active(bool(saved.get("browser_access",inferred))); browser_access.set_tooltip_text("Permite controlar o navegador embutido no painel")
         browser_access.get_style_context().add_class("browser-mode")
-        new_account=Gtk.Button(label="+ conta"); new_account.get_style_context().add_class("card-action"); new_account.connect("clicked",self.add_profile_for_agent,agent,combo)
-        remove=Gtk.Button(label="×"); remove.set_tooltip_text("Remover agente"); remove.get_style_context().add_class("danger-action"); remove.connect("clicked",self.remove_session,row,combo)
-        header.pack_start(badge,False,False,0); header.pack_start(provider_label,True,True,0); header.pack_end(remove,False,False,0); header.pack_end(new_account,False,False,0); header.pack_end(enabled,False,False,2); header.pack_end(status,False,False,0)
-        if agent in ("codex","gemini"):header.pack_end(auto_mode,False,False,5)
-        header.pack_end(browser_access,False,False,5)
-        fields=Gtk.Grid(column_spacing=10,row_spacing=7); fields.set_column_homogeneous(True)
-        def field(label,widget):
-            box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=3); caption=Gtk.Label(label=label.upper(),xalign=0); caption.get_style_context().add_class("field-caption")
-            box.pack_start(caption,False,False,0); box.pack_start(widget,False,False,0); return box
-        fields.attach(field("Conta",combo),0,0,1,1); fields.attach(field("Modelo",model),1,0,1,1)
-        fields.attach(field("Nome na grade",name),0,1,1,1); fields.attach(field("Função",role),1,1,1,1)
-        fields.attach(field("Persona / System Prompt",persona),0,2,2,1)
-        fields.attach(field("Visual do mascote",skin),0,3,2,1)
-        outer.pack_start(header,False,False,0); outer.pack_start(fields,False,False,0)
+        new_account=Gtk.Button(label="＋ Adicionar conta"); new_account.get_style_context().add_class("card-action"); new_account.connect("clicked",self.add_profile_for_agent,agent,combo)
+        header.pack_start(badge,False,False,0); header.pack_start(provider_label,True,True,0); header.pack_end(status,False,False,0)
+        card_name=Gtk.Label(xalign=0); card_name.set_ellipsize(Pango.EllipsizeMode.END); card_name.get_style_context().add_class("agent-card-name")
+        card_role=Gtk.Label(xalign=0); card_role.set_line_wrap(True); card_role.set_lines(2); card_role.set_ellipsize(Pango.EllipsizeMode.END); card_role.get_style_context().add_class("agent-card-role")
+        card_account=Gtk.Label(xalign=0); card_account.set_ellipsize(Pango.EllipsizeMode.END); card_account.get_style_context().add_class("agent-card-meta")
+        card_model=Gtk.Label(xalign=0); card_model.set_ellipsize(Pango.EllipsizeMode.END); card_model.get_style_context().add_class("agent-card-meta")
+        card_persona=Gtk.Label(xalign=0); card_persona.set_ellipsize(Pango.EllipsizeMode.END); card_persona.get_style_context().add_class("agent-card-meta")
+        flags=Gtk.Label(xalign=0); flags.get_style_context().add_class("agent-card-flags")
+        hint=Gtk.Label(label="Clique para configurar",xalign=0); hint.get_style_context().add_class("agent-card-hint")
+        outer.pack_start(header,False,False,0); outer.pack_start(card_name,False,False,0); outer.pack_start(card_role,False,False,0); outer.pack_start(card_account,False,False,0); outer.pack_start(card_model,False,False,0); outer.pack_start(card_persona,False,False,0); outer.pack_end(hint,False,False,0); outer.pack_end(flags,False,False,0)
         row.add(outer); self.session_list.add(row)
         spec={"agent":agent,"account":combo,"model":model,"name":name,"role":role,"row":row,"enabled":enabled,
-              "auto_mode":auto_mode,"skin":skin,"persona":persona,"status_label":status,"card":outer,"editable":(combo,model,name,role,persona,skin,new_account,auto_mode)}; self.session_specs.append(spec)
+              "auto_mode":auto_mode,"skin":skin,"persona":persona,"status_label":status,"card":outer,"editable":(combo,model,name,role,persona,skin,new_account,auto_mode),
+              "summary_widgets":(card_name,card_role,card_account,card_model,card_persona,flags),"new_account":new_account}; self.session_specs.append(spec); row._central_spec=spec
         spec["browser_access"]=browser_access; spec["editable"]=spec["editable"]+(browser_access,)
         enabled.connect("notify::active",lambda switch,_prop,s=spec:self.toggle_session(s))
-        auto_mode.connect("toggled",lambda *_args:self.persist_state())
-        browser_access.connect("toggled",lambda *_args:self.persist_state())
+        auto_mode.connect("toggled",lambda *_args,s=spec:(self.refresh_session_card(s),self.persist_state()))
+        browser_access.connect("toggled",lambda *_args,s=spec:(self.refresh_session_card(s),self.persist_state()))
         self.lembrar_conta(combo)
         combo.connect("changed",lambda *_args:self.refresh_grid_summary())
-        for widget,signal in ((combo,"changed"),(model,"changed"),(persona,"changed"),(skin,"changed"),(name,"changed"),(role,"changed")):widget.connect(signal,lambda *_args:self.persist_state())
+        for widget,signal in ((combo,"changed"),(model,"changed"),(persona,"changed"),(skin,"changed"),(name,"changed"),(role,"changed")):widget.connect(signal,lambda *_args,s=spec:(self.refresh_session_card(s),self.persist_state()))
         self.toggle_session(spec,persist=False); self.session_list.show_all(); self.refresh_grid_summary(); self.persist_state()
+    def refresh_session_card(self,spec):
+        if "summary_widgets" not in spec:return
+        card_name,card_role,card_account,card_model,card_persona,flags=spec["summary_widgets"]
+        card_name.set_text(spec["name"].get_text().strip() or "Agente sem nome")
+        card_role.set_text(spec["role"].get_text().strip() or "Sem função definida")
+        card_account.set_text(f"CONTA   {spec['account'].get_active_text() or 'não selecionada'}")
+        card_model.set_text(f"MODELO   {spec['model'].get_active_text() or 'automático'}")
+        card_persona.set_text(f"PERSONA   {spec['persona'].get_active_text() or 'nenhuma'}")
+        active_flags=[]
+        if spec["browser_access"].get_active():active_flags.append("NAVEGADOR")
+        if spec["agent"] in ("codex","gemini") and spec["auto_mode"].get_active():active_flags.append("AUTO MODE")
+        flags.set_text("  •  ".join(active_flags) if active_flags else "CONFIGURAÇÃO PADRÃO")
+    def edit_session_dialog(self,spec):
+        widgets=(spec["account"],spec["model"],spec["name"],spec["role"],spec["persona"],spec["skin"],spec["enabled"],spec["auto_mode"],spec["browser_access"])
+        snapshot=[]
+        for widget in widgets:
+            if isinstance(widget,Gtk.ComboBox):snapshot.append(widget.get_active_id())
+            elif isinstance(widget,Gtk.Entry):snapshot.append(widget.get_text())
+            else:snapshot.append(widget.get_active())
+        dlg=Gtk.Dialog(title=f"Configurar agente · {spec['name'].get_text()}",transient_for=self,modal=True,destroy_with_parent=True)
+        dlg.add_button("Remover agente",1001); dlg.add_button("Cancelar",Gtk.ResponseType.CANCEL); dlg.add_button("Salvar alterações",Gtk.ResponseType.OK); dlg.set_default_size(720,610)
+        area=dlg.get_content_area(); area.set_spacing(10); area.set_margin_start(18); area.set_margin_end(18); area.set_margin_top(14); area.set_margin_bottom(14)
+        intro=Gtk.Label(label="Conta, modelo, responsabilidade e comportamento deste terminal.",xalign=0); intro.get_style_context().add_class("section-note"); area.pack_start(intro,False,False,0)
+        grid=Gtk.Grid(column_spacing=12,row_spacing=10); grid.set_column_homogeneous(True); area.pack_start(grid,True,True,0)
+        def attach(label,widget,column,row,width=1):
+            box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=4); caption=Gtk.Label(label=label.upper(),xalign=0); caption.get_style_context().add_class("field-caption"); box.pack_start(caption,False,False,0); box.pack_start(widget,False,False,0); grid.attach(box,column,row,width,1)
+        attach("Conta",spec["account"],0,0); attach("Modelo",spec["model"],1,0); attach("Nome na grade",spec["name"],0,1); attach("Função / responsabilidade",spec["role"],1,1); attach("Persona / System Prompt",spec["persona"],0,2,2); attach("Visual do mascote",spec["skin"],0,3,2)
+        options=Gtk.Box(spacing=12); options.pack_start(Gtk.Label(label="Agente ativo"),False,False,0); options.pack_start(spec["enabled"],False,False,0); options.pack_start(spec["browser_access"],False,False,0)
+        if spec["agent"] in ("codex","gemini"):options.pack_start(spec["auto_mode"],False,False,0)
+        grid.attach(options,0,4,2,1); grid.attach(spec["new_account"],0,5,1,1)
+        dlg.show_all(); response=dlg.run()
+        # Esses controles pertencem ao agente, não ao diálogo. Solte-os antes de destruir a janela.
+        for widget in widgets+(spec["new_account"],):
+            parent=widget.get_parent()
+            if parent:parent.remove(widget)
+        dlg.destroy()
+        if response==1001:self.remove_session(None,spec["row"],spec["account"]); return
+        if response!=Gtk.ResponseType.OK:
+            for widget,value in zip(widgets,snapshot):
+                if isinstance(widget,Gtk.ComboBox):widget.set_active_id(value)
+                elif isinstance(widget,Gtk.Entry):widget.set_text(value)
+                else:widget.set_active(value)
+        self.refresh_session_card(spec); self.persist_state()
     def toggle_session(self,spec,persist=True):
         active=spec["enabled"].get_active()
         spec["status_label"].set_text("ATIVO" if active else "PAUSADO")
@@ -2532,6 +2576,7 @@ class MainWindow(Gtk.Window):
         if active:context.remove_class("agent-disabled")
         else:context.add_class("agent-disabled")
         for widget in spec["editable"]:widget.set_sensitive(active)
+        self.refresh_session_card(spec)
         self.refresh_grid_summary()
         if persist:self.persist_state()
     def remove_session(self,_button,row,combo):
