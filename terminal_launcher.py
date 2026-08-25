@@ -6,6 +6,11 @@ import hashlib, json, math, os, re, shlex, shutil, signal, socket, subprocess, s
 from datetime import datetime, timezone
 from dataclasses import asdict
 from pathlib import Path
+
+# No WSLg, janelas GTK podem encerrar com erro de protocolo Wayland.
+# XWayland mantém o launcher e suas janelas auxiliares independentes e estáveis.
+if os.environ.get("WSL_DISTRO_NAME"):os.environ["GDK_BACKEND"]="x11"
+
 import gi
 gi.require_version("Gdk", "3.0"); gi.require_version("GdkPixbuf", "2.0"); gi.require_version("Gtk", "3.0"); gi.require_version("Vte", "2.91")
 gi.require_version("WebKit2","4.1")
@@ -47,6 +52,7 @@ LEGACY_PROFILES_FILE = APP_DIR / "perfis.json"
 LEGACY_STATE_FILE = APP_DIR / "estado.json"
 MASCOT_STATE_FILE = Path.home()/".local/state/central-agentes/mascotes.json"
 FLOATING_MASCOTS = APP_DIR/"mascotes_flutuantes.py"
+OFFICE_2D = APP_DIR/"escritorio_2d.py"
 CLAUDE_STABLE = Path.home()/".local/share/central-agentes/claude-runtime/node_modules/.bin/claude"
 ACCOUNT_BASE = Path.home()/".config/central-agentes/contas"
 # Únicos destinos aceitos para config dir de conta (incidente 18/08/2026: config_dir solto virou pasta com token dentro de um repositório).
@@ -1871,6 +1877,7 @@ class MainWindow(Gtk.Window):
         for key,title_text,subtitle,page in pages:
             view_title="Pipeline operacional" if key=="pipeline" else title_text
             self.page_stack.add_named(page,key); button=Gtk.ToggleButton(label=title_text); button.nav_label=title_text; button.nav_icon={"grade":"⚙","pipeline":"▦","consumo":"◴"}[key]; button.set_tooltip_text(title_text); button.get_style_context().add_class("sidebar-item"); button.connect("clicked",self.select_page,key,view_title,subtitle); self.sidebar_nav.pack_start(button,False,False,0); self.nav_buttons.append((key,button,view_title,subtitle))
+        self.office_button=Gtk.Button(label="Escritório 2D"); self.office_button.nav_label="Escritório 2D"; self.office_button.nav_icon="▣"; self.office_button.set_tooltip_text("Abrir o escritório 2D dos agentes"); self.office_button.get_style_context().add_class("sidebar-item"); self.office_button.connect("clicked",self.open_2d_office); self.sidebar_nav.pack_start(self.office_button,False,False,0)
         self.session_card=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=5); self.session_card.get_style_context().add_class("sidebar-session"); session_label=Gtk.Label(label="SESSÃO",xalign=0); session_label.get_style_context().add_class("sidebar-caption"); self.sidebar_status=Gtk.Label(label="●  Nenhum terminal ativo",xalign=0); self.sidebar_status.get_style_context().add_class("sidebar-status"); self.sidebar_path=Gtk.Label(label="Ambiente local",xalign=0); self.sidebar_path.set_line_wrap(True); self.sidebar_path.get_style_context().add_class("sidebar-path"); self.theme_totem=Gtk.Label(xalign=0); self.theme_totem.get_style_context().add_class("theme-totem"); self.session_card.pack_start(session_label,False,False,0); self.session_card.pack_start(self.sidebar_status,False,False,0); self.session_card.pack_start(self.sidebar_path,False,False,0); self.session_card.pack_start(self.theme_totem,False,False,0); self.sidebar.pack_end(self.session_card,False,False,0)
         self.sidebar_collapsed=bool(self.saved_orchestration.get("sidebar_collapsed",False)); self.set_sidebar_collapsed(self.sidebar_collapsed,persist=False)
         self.apply_theme(self.theme_combo.get_active_id() or "dracula",persist=False)
@@ -1926,6 +1933,7 @@ class MainWindow(Gtk.Window):
         if collapsed:context.add_class("sidebar-collapsed")
         self.sidebar.set_size_request(66 if collapsed else 238,-1); self.brand_logo.set_visible(not collapsed); self.brand_logo.set_no_show_all(collapsed); self.brand_text.set_visible(not collapsed); self.brand_text.set_no_show_all(collapsed); self.session_card.set_visible(not collapsed); self.session_card.set_no_show_all(collapsed); self.sidebar_toggle.set_label("›" if collapsed else "‹")
         for _key,button,_title,_subtitle in self.nav_buttons:button.set_label(button.nav_icon if collapsed else button.nav_label)
+        self.office_button.set_label(self.office_button.nav_icon if collapsed else self.office_button.nav_label)
         if persist:self.persist_state()
     def update_panel_caption(self,panel,minutes):
         key="panel-"+panel.panel_id; subtitle=f"{len(panel.entries)} agentes em execução · ciclo {minutes} min · {panel.directory}"
@@ -2060,6 +2068,11 @@ class MainWindow(Gtk.Window):
     def open_floating_mascots(self,_button=None):
         try:subprocess.Popen([sys.executable,str(FLOATING_MASCOTS)],cwd=str(Path.home()),start_new_session=True)
         except OSError as error:self.message(f"Não foi possível abrir os mascotes: {error}")
+    def open_2d_office(self,_button=None):
+        if not OFFICE_2D.is_file():
+            return self.message("O Escritório 2D não está disponível nesta instalação. Atualize a Central de Agentes e tente novamente.")
+        try:subprocess.Popen([sys.executable,str(OFFICE_2D)],cwd=str(Path.home()),start_new_session=True)
+        except OSError as error:self.message(f"Não foi possível abrir o Escritório 2D: {error}")
     def refresh_agent_tokens(self):
         """Le o consumo de cada agente numa thread: o parse dos jsonl (medido em ~200 ms com
         historico grande) travava a janela se rodasse no laço principal."""
