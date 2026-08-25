@@ -5,6 +5,10 @@ from __future__ import annotations
 import fcntl, json, math, os, random, re, socket, subprocess, threading, time
 from pathlib import Path
 
+# O backend Wayland do WSLg pode encerrar janelas GTK com erro de protocolo.
+# XWayland faz parte do WSLg e mantém o escritório independente.
+if os.environ.get("WSL_DISTRO_NAME"):os.environ["GDK_BACKEND"]="x11"
+
 import gi
 gi.require_version("Gtk","3.0"); gi.require_version("Gdk","3.0"); gi.require_version("PangoCairo","1.0")
 from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango, PangoCairo
@@ -12,8 +16,10 @@ from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango, PangoCairo
 STATE_FILE=Path.home()/".local/state/central-agentes/mascotes.json"
 LOCK_FILE=Path(f"/tmp/central-agentes-escritorio-{os.getuid()}.lock")
 APP_DIR=Path(__file__).resolve().parent
-OFFICE_BACKGROUND=APP_DIR/"assets/office2d/cyber-office-v1.png"
-TEAM_SPRITES=APP_DIR/"assets/office2d/team-sprites-v1.png"
+DATA_DIR=Path(os.environ.get("CENTRAL_AGENTS_DATA_DIR","/usr/share/central-agents"))
+if not (DATA_DIR/"assets/office2d").is_dir():DATA_DIR=APP_DIR
+OFFICE_BACKGROUND=DATA_DIR/"assets/office2d/cyber-office-v1.png"
+TEAM_SPRITES=DATA_DIR/"assets/office2d/team-sprites-v1.png"
 KANBAN_FILE=Path.home()/".local/share/central-agentes/kanban.json"
 CONFIG_FILE=Path.home()/".config/central-agentes/estado.json"
 ARTIFACT_BASE=Path.home()/".local/share/central-agentes/arquivos"
@@ -229,13 +235,17 @@ class OfficeScene(Gtk.DrawingArea):
 
 class OfficeWindow(Gtk.Window):
     def __init__(self):
-        super().__init__(title="Central de Agentes · Escritório 2D"); self.set_default_size(1380,840); self.maximize()
+        super().__init__(title="Central de Agentes · Escritório 2D"); self.set_default_size(1380,840); self.set_resizable(True)
         self.state={"panels":[],"agents":[]}; self.panel_id=None; self.selected_id=None; self.room_buttons={}; self.busy=False; self.changing_room=False; self.scene_signature=None
         self.known_events=set(); self.latest_by_agent={}; self.visible_events=[]
         root=Gtk.Box(orientation=Gtk.Orientation.VERTICAL); self.add(root)
         top=Gtk.Box(spacing=8); top.get_style_context().add_class("office-top"); brand=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=0)
         title=Gtk.Label(label="PIXEL OPS // ESCRITÓRIO 2D",xalign=0); title.get_style_context().add_class("office-brand"); self.subtitle=Gtk.Label(label="Conectando à Central…",xalign=0); self.subtitle.get_style_context().add_class("office-subtitle"); brand.pack_start(title,False,False,0); brand.pack_start(self.subtitle,False,False,0); top.pack_start(brand,False,False,10)
-        self.rooms=Gtk.Box(spacing=6); top.pack_start(self.rooms,True,True,12); close=Gtk.Button(label="Fechar visualização"); close.connect("clicked",lambda *_:self.destroy()); top.pack_end(close,False,False,0); root.pack_start(top,False,False,0)
+        self.rooms=Gtk.Box(spacing=6); top.pack_start(self.rooms,True,True,12)
+        close=Gtk.Button(label="Fechar visualização"); close.connect("clicked",lambda *_:self.destroy())
+        self.size_button=Gtk.Button(label="□ Maximizar"); self.size_button.connect("clicked",self.toggle_window_size)
+        minimize=Gtk.Button(label="— Minimizar"); minimize.connect("clicked",lambda *_:self.iconify())
+        top.pack_end(close,False,False,0); top.pack_end(self.size_button,False,False,0); top.pack_end(minimize,False,False,0); root.pack_start(top,False,False,0)
         body=Gtk.Box(); self.scene=OfficeScene(self); body.pack_start(self.scene,True,True,0); self.side=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=8); self.side.set_size_request(390,-1); self.side.get_style_context().add_class("office-side"); body.pack_end(self.side,False,False,0); root.pack_start(body,True,True,0)
         self.agent_name=Gtk.Label(label="Selecione um agente",xalign=0); self.agent_name.set_line_wrap(True); self.agent_name.get_style_context().add_class("agent-name"); self.agent_role=Gtk.Label(xalign=0); self.agent_role.set_line_wrap(True); self.agent_role.get_style_context().add_class("agent-role"); self.agent_state=Gtk.Label(label="—",xalign=0); self.agent_state.get_style_context().add_class("agent-state")
         self.side.pack_start(self.agent_name,False,False,0); self.side.pack_start(self.agent_role,False,False,0); self.side.pack_start(self.agent_state,False,False,0)
@@ -249,7 +259,15 @@ class OfficeWindow(Gtk.Window):
         self.message=Gtk.Entry(); self.message.set_placeholder_text("Digite uma orientação…"); self.message.get_style_context().add_class("chat-entry"); self.message.connect("activate",lambda *_:self.send_message()); self.side.pack_start(self.message,False,False,0)
         actions=Gtk.Box(spacing=7); send=Gtk.Button(label="Enviar mensagem"); send.get_style_context().add_class("send-button"); send.connect("clicked",lambda *_:self.send_message()); focus=Gtk.Button(label="Abrir terminal"); focus.get_style_context().add_class("focus-button"); focus.connect("clicked",lambda *_:self.focus_agent()); actions.pack_start(send,True,True,0); actions.pack_start(focus,False,False,0); self.side.pack_start(actions,False,False,0)
         self.toast=Gtk.Label(xalign=0); self.toast.set_line_wrap(True); self.toast.get_style_context().add_class("office-toast"); self.side.pack_end(self.toast,False,False,4)
-        self.connect("destroy",lambda *_:Gtk.main_quit()); GLib.timeout_add_seconds(1,self.refresh); self.refresh(); self.rebuild_feed(); self.show_all()
+        self.connect("window-state-event",self.window_state_changed); self.connect("destroy",lambda *_:Gtk.main_quit()); GLib.timeout_add_seconds(1,self.refresh); self.refresh(); self.rebuild_feed(); self.show_all()
+    def window_state_changed(self,_window,event):
+        maximized=bool(event.new_window_state & Gdk.WindowState.MAXIMIZED)
+        self.size_button.set_label("❐ Restaurar" if maximized else "□ Maximizar")
+        return False
+    def toggle_window_size(self,_button=None):
+        window=self.get_window(); maximized=bool(window and window.get_state() & Gdk.WindowState.MAXIMIZED)
+        if maximized:self.unmaximize()
+        else:self.maximize()
     def read_state(self):
         try:return json.loads(STATE_FILE.read_text(encoding="utf-8"))
         except (OSError,ValueError):return {"panels":[],"agents":[],"heartbeat":0}

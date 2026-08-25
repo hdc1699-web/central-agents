@@ -2,6 +2,7 @@ terminal_launcher.py usr/lib/central-agents/
 central_agents_ctl.py usr/lib/central-agents/
 mascote.py usr/lib/central-agents/
 mascotes_flutuantes.py usr/lib/central-agents/
+escritorio_2d.py usr/lib/central-agents/
 persona_store.py usr/lib/central-agents/
 skin_store.py usr/lib/central-agents/
 central_agents/*.py usr/lib/central-agents/central_agents/
