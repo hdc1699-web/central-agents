@@ -20,3 +20,10 @@ ANALISE-BUGS-GARGALOS.md
 
 # Instalador gerado pelo Inno Setup.
 /packaging/windows/output/
+
+# Ambiente e artefatos da aplicação nativa para Windows.
+/apps/windows/.venv/
+/apps/windows/build/
+/apps/windows/dist/
+/apps/windows/src/*.egg-info/
+/apps/windows/frontend/node_modules/
