@@ -28,6 +28,11 @@ window { background:#151323; color:#f8f8f2; }
 .agent-state { background:#2c2642; border-radius:12px; padding:6px 10px; color:#50fa7b; font-weight:bold; }
 .info-label { color:#7f75a3; font-size:9px; font-weight:bold; letter-spacing:1px; }
 .info-value { color:#e8e4f4; font-size:11px; }
+.feed-title { color:#ff79c6; font-size:11px; font-weight:900; letter-spacing:1px; }
+.feed-card { background:#242039; border:1px solid #443b69; border-radius:8px; padding:8px; }
+.feed-meta { color:#8be9fd; font-size:9px; font-weight:bold; }
+.feed-text { color:#ddd8eb; font-size:10px; }
+.office-side list, .office-side row { background:transparent; }
 .chat-entry { background:#100e19; border:1px solid #6654a3; border-radius:8px; padding:9px; color:white; }
 .send-button { background:#ff4fa3; border-radius:8px; color:#160b13; font-weight:bold; padding:9px 14px; }
 .focus-button { background:#30294a; border:1px solid #6f5caf; border-radius:8px; padding:8px; }
@@ -63,7 +68,7 @@ class OfficeScene(Gtk.DrawingArea):
         super().__init__(); self.window=window; self.set_hexpand(True); self.set_vexpand(True)
         self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK|Gdk.EventMask.POINTER_MOTION_MASK)
         self.connect("draw",self.draw); self.connect("button-press-event",self.clicked)
-        self.actors={}; self.hitboxes={}; self.phase=0.; self.last=time.monotonic()
+        self.actors={}; self.hitboxes={}; self.flights=[]; self.seen_flights=set(); self.phase=0.; self.last=time.monotonic()
         self.background=GdkPixbuf.Pixbuf.new_from_file(str(OFFICE_BACKGROUND)); self.sprite_sheet=GdkPixbuf.Pixbuf.new_from_file(str(TEAM_SPRITES)); self.render_cache={}
         # 8 FPS somente durante deslocamentos; parado, o heartbeat de 1 s redesenha a sala.
         # Assim três grades cheias não ganham um quarto consumidor constante de CPU.
@@ -93,7 +98,7 @@ class OfficeScene(Gtk.DrawingArea):
             if actor_id not in alive:self.actors.pop(actor_id,None)
         moving=False
         for agent,target in zip(agents,targets):
-            actor=self.actors.setdefault(agent["id"],{"x":target[0]+random.randint(-70,70),"y":target[1]+random.randint(-40,40),"tx":target[0],"ty":target[1],"state":agent.get("state")})
+            actor=self.actors.setdefault(agent["id"],{"x":target[0]+random.randint(-70,70),"y":target[1]+random.randint(-40,40),"tx":target[0],"ty":target[1],"state":agent.get("state"),"pose":"walking","pose_since":now,"facing":1})
             state=agent.get("state","ocioso")
             if actor["state"]!=state:
                 actor["state"]=state
@@ -103,9 +108,25 @@ class OfficeScene(Gtk.DrawingArea):
                 actor["tx"],actor["ty"]=target
             dx,dy=actor["tx"]-actor["x"],actor["ty"]-actor["y"]; dist=math.hypot(dx,dy)
             if dist>1.5:
-                speed=min(dist,110*dt); actor["x"]+=dx/dist*speed; actor["y"]+=dy/dist*speed; moving=True
+                speed=min(dist,110*dt); actor["facing"]=1 if dx>=0 else -1; actor["x"]+=dx/dist*speed; actor["y"]+=dy/dist*speed; actor["pose"]="walking"; moving=True
+            else:
+                new_pose="talking" if state in ("mensagem","digitando") else "sitting"
+                if actor.get("pose")!=new_pose:actor["pose"]=new_pose; actor["pose_since"]=now; moving=True
+                elif new_pose=="sitting" and now-actor.get("pose_since",now)<.5:moving=True
+        for flight in list(self.flights):
+            flight["progress"]+=dt/1.15; moving=True
+            if flight["progress"]>=1:self.flights.remove(flight)
         if moving:self.queue_draw()
         return True
+    def sync_message_flights(self,events):
+        agents={a["id"] for a in self.room_agents()}
+        for event in events:
+            event_id=event.get("id")
+            if event_id in self.seen_flights:continue
+            self.seen_flights.add(event_id)
+            if event.get("kind")=="message" and event.get("from_id") in agents and event.get("to_id") in agents:
+                self.flights.append({"id":event_id,"source":event["from_id"],"target":event["to_id"],"progress":0.0})
+        if len(self.seen_flights)>500:self.seen_flights=set(list(self.seen_flights)[-300:])
     def sprite_index(self,agent):
         text=(agent.get("name","")+" "+agent.get("role","")).lower()
         if "orquestr" in text:return 0
@@ -120,13 +141,27 @@ class OfficeScene(Gtk.DrawingArea):
             self.render_cache[key]=source.scale_simple(key[1],key[2],GdkPixbuf.InterpType.NEAREST)
         return self.render_cache[key]
     def draw_person(self,cr,agent,x,y,moving):
-        state=agent.get("state","ocioso"); status=STATE_COLORS.get(state,(.55,.55,.7)); bob=(3*abs(math.sin(self.phase*8))) if moving else math.sin(self.phase*2)*1.2
+        state=agent.get("state","ocioso"); status=STATE_COLORS.get(state,(.55,.55,.7)); actor=self.actors.get(agent["id"],{}); pose=actor.get("pose","sitting")
+        bob=(4*abs(math.sin(self.phase*10))) if moving else (math.sin(self.phase*3)*1.4 if pose=="talking" else 0)
         cr.save(); cr.translate(x,y+8); cr.scale(1,.32); cr.set_source_rgba(0,0,0,.42); cr.arc(0,0,31,0,math.tau); cr.fill(); cr.restore()
-        pixbuf=self.sprite(self.sprite_index(agent)); Gdk.cairo_set_source_pixbuf(cr,pixbuf,x-48,y-124-bob); cr.paint()
+        pixbuf=self.sprite(self.sprite_index(agent)); cr.save(); cr.translate(x,y-56-bob); cr.scale(actor.get("facing",1),1)
+        if pose=="walking":cr.rotate(math.sin(self.phase*10)*.045)
+        elif pose=="sitting":
+            progress=min(1,(time.monotonic()-actor.get("pose_since",0))/.45); progress=progress*progress*(3-2*progress); cr.scale(1,1-.12*progress)
+        Gdk.cairo_set_source_pixbuf(cr,pixbuf,-48,-68); cr.paint(); cr.restore()
+        if pose=="sitting" and not moving:
+            # Frente discreta da cadeira/mesa cria a leitura de personagem sentado,
+            # sem carregar outro atlas de animação na memória.
+            self.rounded(cr,x-38,y-35,76,23,6,(.075,.065,.13),(.35,.28,.55))
         pulse=.55+.4*math.sin(self.phase*5); cr.set_source_rgba(*status,pulse); cr.arc(x,y-64-bob,51,0,math.tau); cr.set_line_width(2); cr.stroke()
         label=agent.get("name","Agente"); self.rounded(cr,x-76,y+13,152,37,8,(.055,.045,.10),status); self.text(cr,label,x-70,y+18,10,(.97,.97,1),True,140,Pango.Alignment.CENTER); self.text(cr,state,x-55,y+34,8,status,True,110,Pango.Alignment.CENTER)
-        if state in ("mensagem","digitando"):
-            self.rounded(cr,x+35,y-130,86,30,10,(.96,.96,1),status); self.text(cr,"falando…",x+42,y-122,9,(.12,.09,.2),True,72,Pango.Alignment.CENTER)
+        latest=self.window.latest_by_agent.get(agent["id"])
+        if latest:
+            bubble=latest.get("text",""); age=time.time()-latest.get("ts",0)
+            if age<16:
+                bx=max(8,min(self.get_allocated_width()-292,x-138)); by=max(145,y-185)
+                self.rounded(cr,bx,by,276,58,11,(.97,.97,1),status); self.text(cr,bubble,bx+12,by+10,9,(.10,.08,.18),False,252)
+                cr.set_source_rgb(*status); cr.move_to(x-7,by+58); cr.line_to(x+8,by+58); cr.line_to(x,by+69); cr.close_path(); cr.fill()
         self.hitboxes[agent["id"]]=(x-52,y-130,104,182)
     def draw(self,_widget,cr):
         w,h=self.get_allocated_width(),self.get_allocated_height(); self.hitboxes={}
@@ -143,6 +178,12 @@ class OfficeScene(Gtk.DrawingArea):
         # Personagens reais caminham sobre o cenário; o mobiliário permanece no bitmap.
         for agent,(tx,ty) in zip(agents,positions):
             actor=self.actors.get(agent["id"],{"x":tx,"y":ty}); moving=math.hypot(actor.get("tx",tx)-actor["x"],actor.get("ty",ty)-actor["y"])>2; self.draw_person(cr,agent,actor["x"],actor["y"],moving)
+        # Mensagens reais cruzam a sala como envelopes luminosos entre remetente e destino.
+        for flight in self.flights:
+            source=self.actors.get(flight["source"]); target=self.actors.get(flight["target"])
+            if not source or not target:continue
+            p=flight["progress"]; x=source["x"]+(target["x"]-source["x"])*p; y=source["y"]+(target["y"]-source["y"])*p-70-math.sin(p*math.pi)*90
+            cr.set_source_rgba(.55,.95,1,.35); cr.arc(x,y,18,0,math.tau); cr.fill(); self.rounded(cr,x-11,y-8,22,16,3,(.95,.97,1),(.35,1,.95)); cr.set_source_rgb(.35,.18,.65); cr.move_to(x-10,y-7); cr.line_to(x,y+1); cr.line_to(x+10,y-7); cr.stroke()
         if not agents:self.text(cr,"Esta sala ainda não tem agentes visíveis",60,210,18,(.65,.6,.8),True)
         return False
     def clicked(self,_widget,event):
@@ -158,30 +199,61 @@ class OfficeWindow(Gtk.Window):
     def __init__(self):
         super().__init__(title="Central de Agentes · Escritório 2D"); self.set_default_size(1380,840); self.maximize()
         self.state={"panels":[],"agents":[]}; self.panel_id=None; self.selected_id=None; self.room_buttons={}; self.busy=False; self.changing_room=False; self.scene_signature=None
+        self.known_events=set(); self.latest_by_agent={}; self.visible_events=[]
         root=Gtk.Box(orientation=Gtk.Orientation.VERTICAL); self.add(root)
         top=Gtk.Box(spacing=8); top.get_style_context().add_class("office-top"); brand=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=0)
         title=Gtk.Label(label="PIXEL OPS // ESCRITÓRIO 2D",xalign=0); title.get_style_context().add_class("office-brand"); self.subtitle=Gtk.Label(label="Conectando à Central…",xalign=0); self.subtitle.get_style_context().add_class("office-subtitle"); brand.pack_start(title,False,False,0); brand.pack_start(self.subtitle,False,False,0); top.pack_start(brand,False,False,10)
         self.rooms=Gtk.Box(spacing=6); top.pack_start(self.rooms,True,True,12); close=Gtk.Button(label="Fechar visualização"); close.connect("clicked",lambda *_:self.destroy()); top.pack_end(close,False,False,0); root.pack_start(top,False,False,0)
-        body=Gtk.Box(); self.scene=OfficeScene(self); body.pack_start(self.scene,True,True,0); self.side=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=10); self.side.set_size_request(310,-1); self.side.get_style_context().add_class("office-side"); body.pack_end(self.side,False,False,0); root.pack_start(body,True,True,0)
+        body=Gtk.Box(); self.scene=OfficeScene(self); body.pack_start(self.scene,True,True,0); self.side=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=8); self.side.set_size_request(390,-1); self.side.get_style_context().add_class("office-side"); body.pack_end(self.side,False,False,0); root.pack_start(body,True,True,0)
         self.agent_name=Gtk.Label(label="Selecione um agente",xalign=0); self.agent_name.set_line_wrap(True); self.agent_name.get_style_context().add_class("agent-name"); self.agent_role=Gtk.Label(xalign=0); self.agent_role.set_line_wrap(True); self.agent_role.get_style_context().add_class("agent-role"); self.agent_state=Gtk.Label(label="—",xalign=0); self.agent_state.get_style_context().add_class("agent-state")
         self.side.pack_start(self.agent_name,False,False,0); self.side.pack_start(self.agent_role,False,False,0); self.side.pack_start(self.agent_state,False,False,0)
         self.info={}
         for key,label in (("agent","PROVEDOR"),("model","MODELO"),("account","CONTA"),("tokens","TOKENS LOCAIS"),("branch","WORKTREE / BRANCH")):
             caption=Gtk.Label(label=label,xalign=0); caption.get_style_context().add_class("info-label"); value=Gtk.Label(xalign=0); value.set_line_wrap(True); value.set_lines(2); value.set_ellipsize(Pango.EllipsizeMode.MIDDLE); value.get_style_context().add_class("info-value"); self.side.pack_start(caption,False,False,0); self.side.pack_start(value,False,False,0); self.info[key]=value
+        feed_header=Gtk.Label(label="ATIVIDADE DA SALA // TEMPO REAL",xalign=0); feed_header.get_style_context().add_class("feed-title"); self.side.pack_start(feed_header,False,False,4)
+        self.feed=Gtk.ListBox(); self.feed.set_selection_mode(Gtk.SelectionMode.NONE)
+        feed_scroll=Gtk.ScrolledWindow(); feed_scroll.set_policy(Gtk.PolicyType.NEVER,Gtk.PolicyType.AUTOMATIC); feed_scroll.set_min_content_height(180); feed_scroll.add(self.feed); self.side.pack_start(feed_scroll,True,True,0); self.feed_scroll=feed_scroll
         self.side.pack_start(Gtk.Separator(),False,False,6); chat_label=Gtk.Label(label="CONVERSAR COM ESTE AGENTE",xalign=0); chat_label.get_style_context().add_class("info-label"); self.side.pack_start(chat_label,False,False,0)
         self.message=Gtk.Entry(); self.message.set_placeholder_text("Digite uma orientação…"); self.message.get_style_context().add_class("chat-entry"); self.message.connect("activate",lambda *_:self.send_message()); self.side.pack_start(self.message,False,False,0)
         actions=Gtk.Box(spacing=7); send=Gtk.Button(label="Enviar mensagem"); send.get_style_context().add_class("send-button"); send.connect("clicked",lambda *_:self.send_message()); focus=Gtk.Button(label="Abrir terminal"); focus.get_style_context().add_class("focus-button"); focus.connect("clicked",lambda *_:self.focus_agent()); actions.pack_start(send,True,True,0); actions.pack_start(focus,False,False,0); self.side.pack_start(actions,False,False,0)
         self.toast=Gtk.Label(xalign=0); self.toast.set_line_wrap(True); self.toast.get_style_context().add_class("office-toast"); self.side.pack_end(self.toast,False,False,4)
-        self.connect("destroy",lambda *_:Gtk.main_quit()); GLib.timeout_add_seconds(1,self.refresh); self.refresh(); self.show_all()
+        self.connect("destroy",lambda *_:Gtk.main_quit()); GLib.timeout_add_seconds(1,self.refresh); self.refresh(); self.rebuild_feed(); self.show_all()
     def read_state(self):
         try:return json.loads(STATE_FILE.read_text(encoding="utf-8"))
         except (OSError,ValueError):return {"panels":[],"agents":[],"heartbeat":0}
     def room_agents(self):return [a for a in self.state.get("agents",[]) if a.get("panel")==self.panel_id and a.get("status")!="encerrado"]
+    def ingest_events(self,events):
+        added=False; initial=not self.known_events
+        for event in events:
+            event_id=event.get("id")
+            if not event_id or event_id in self.known_events:continue
+            self.known_events.add(event_id); added=True
+            if event.get("kind") in ("output","message") and event.get("from_id") not in ("","user"):
+                self.latest_by_agent[event["from_id"]]=event
+                GLib.timeout_add_seconds(16,lambda:self.scene.queue_draw() or False)
+        self.visible_events=[event for event in events if event.get("panel")==self.panel_id][-80:]
+        if initial:self.scene.seen_flights.update(event.get("id") for event in self.visible_events if event.get("id"))
+        self.scene.sync_message_flights(self.visible_events)
+        if added:self.rebuild_feed()
+    def rebuild_feed(self):
+        for child in list(self.feed.get_children()):self.feed.remove(child)
+        if not self.visible_events:
+            empty=Gtk.Label(label="Aguardando a próxima atividade da equipe…",xalign=0); empty.set_margin_top(12); empty.set_margin_start(8); empty.get_style_context().add_class("feed-text"); row=Gtk.ListBoxRow(); row.add(empty); self.feed.add(row)
+        for event in self.visible_events[-35:]:
+            card=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=3); card.get_style_context().add_class("feed-card")
+            destination=f"  →  {event.get('to_name')}" if event.get("to_name") else ""
+            stamp=time.strftime("%H:%M:%S",time.localtime(event.get("ts",time.time())))
+            meta=Gtk.Label(label=f"{stamp}  ·  {event.get('from_name','Agente')}{destination}",xalign=0); meta.set_ellipsize(Pango.EllipsizeMode.END); meta.get_style_context().add_class("feed-meta")
+            text_label=Gtk.Label(label=event.get("text",""),xalign=0); text_label.set_line_wrap(True); text_label.set_lines(3); text_label.set_ellipsize(Pango.EllipsizeMode.END); text_label.get_style_context().add_class("feed-text")
+            card.pack_start(meta,False,False,0); card.pack_start(text_label,False,False,0); row=Gtk.ListBoxRow(); row.add(card); self.feed.add(row)
+        self.feed.show_all()
+        adjustment=self.feed_scroll.get_vadjustment(); GLib.idle_add(lambda:adjustment.set_value(adjustment.get_upper()) or False)
     def refresh(self):
         new=self.read_state(); changed=json.dumps(new.get("panels",[]),sort_keys=True)!=json.dumps(self.state.get("panels",[]),sort_keys=True); self.state=new
         panels=new.get("panels",[])
         if not self.panel_id or not any(p.get("id")==self.panel_id for p in panels):self.panel_id=panels[0].get("id") if panels else None; changed=True
         if changed:self.rebuild_rooms()
+        self.ingest_events(new.get("events",[]))
         if self.panel_id and not self.selected_id:
             leader=next((a for a in self.room_agents() if not a.get("parent") and "orquestr" in a.get("name","").lower()),None)
             if leader:self.select_agent(leader["id"],redraw=False)
@@ -190,6 +262,7 @@ class OfficeWindow(Gtk.Window):
         # O estado continua sendo lido a cada segundo, mas o cenário grande só é
         # repintado quando algo visível muda. Em repouso o escritório custa quase zero.
         signature=tuple((a.get("id"),a.get("panel"),a.get("status"),a.get("state"),a.get("detail")) for a in new.get("agents",[]))
+        signature+=tuple(event.get("id") for event in self.visible_events[-8:])
         signature+=(self.panel_id,)
         if signature!=self.scene_signature:
             self.scene_signature=signature; self.scene.queue_draw()
@@ -209,6 +282,7 @@ class OfficeWindow(Gtk.Window):
         for pid,other in self.room_buttons.items():
             if pid!=panel_id:other.set_active(False)
         self.changing_room=False
+        self.visible_events=[event for event in self.state.get("events",[]) if event.get("panel")==self.panel_id][-80:]; self.rebuild_feed()
         leader=next((a for a in self.room_agents() if not a.get("parent") and "orquestr" in a.get("name","").lower()),None)
         if leader:self.select_agent(leader["id"])
         else:self.agent_name.set_text("Selecione um agente")

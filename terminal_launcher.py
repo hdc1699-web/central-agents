@@ -59,6 +59,7 @@ KANBAN_FILE = Path.home()/".local/share/central-agentes/kanban.json"
 WORKSPACE_USAGE_FILE = Path.home()/".local/share/central-agentes/consumo-workspaces.json"
 ARTIFACT_BASE = Path.home()/".local/share/central-agentes/arquivos"
 ARTIFACT_EXTENSIONS = {".md",".txt",".pdf",".doc",".docx",".odt",".xls",".xlsx",".ods",".csv",".ppt",".pptx",".odp",".html",".htm",".png",".jpg",".jpeg",".webp",".svg",".json",".yaml",".yml"}
+LIVE_OUTPUT_IGNORED = re.compile(r"^(?:[›>❯]\s*$|auto mode on|\? for shortcuts|paste again|esc to interrupt|\s*$)",re.I)
 KANBAN_STAGES = (("backlog","BACKLOG"),("ready","PRONTO"),("doing","EM ANDAMENTO"),
                  ("review","REVISÃO"),("done","CONCLUÍDO"))
 ESPERA_DIGITACAO = 0.30       # s entre tentativas de entregar num quadrante sendo digitado
@@ -783,6 +784,9 @@ class TerminalPanel(Gtk.Box):
         self.panel_id=(resume_snapshot or {}).get("session_id") or uuid.uuid4().hex[:10]
         self.session_name=session_name or (resume_snapshot or {}).get("session_name") or "Sessão"
         self.project=project; self.directory=Path(project.folders[0]); self.entries=[]; self.closed=False
+        # Feed compacto consumido pelo Escritório 2D. Guarda somente eventos recentes e
+        # pequenos trechos já lidos pelo mascote; nunca duplica o scrollback do VTE.
+        self.live_events=[]; self.live_event_sequence=0; self.live_output_signatures={}
         self.orchestration=orchestration or {}; self.profiles=list(profiles or [])
         self.roster_signature=""; self.roster_sync_timer=None
         self.cycle_minutes=int(self.orchestration.get("cycle_minutes",45) or 45)
@@ -1684,6 +1688,27 @@ class TerminalPanel(Gtk.Box):
         return [e for e in self.entries if e is not sender and e.get("status") not in ("encerrado","preparando","pausado","encerrando")]
     def controlador_de(self,terminal):
         return next((c for c in self.controladores if c.terminal is terminal),None)
+    def record_live_event(self,kind,source=None,target=None,text=""):
+        clean=" ".join(str(text or "").split()).strip()
+        if not clean:return
+        self.live_event_sequence+=1
+        self.live_events.append({"id":f"{self.panel_id}-{self.live_event_sequence}","ts":time.time(),
+            "panel":self.panel_id,"kind":kind,"from_id":source.get("id","") if source else "user",
+            "from_name":source.get("name","") if source else "Você",
+            "to_id":target.get("id","") if target else "","to_name":target.get("name","") if target else "",
+            "text":clean[:280]})
+        del self.live_events[:-160]
+    def capture_live_output(self,entry,controller):
+        """Extrai uma fala curta da cauda que o mascote já mantém em memória."""
+        raw=getattr(controller,"cauda","") or ""
+        lines=[" ".join(line.strip().split()) for line in raw.splitlines() if line.strip()]
+        lines=[line for line in lines if not LIVE_OUTPUT_IGNORED.search(line)]
+        if not lines:return ""
+        excerpt=" ".join(lines[-3:])[-280:]
+        signature=(entry["id"],excerpt)
+        if self.live_output_signatures.get(entry["id"])==signature:return ""
+        self.live_output_signatures[entry["id"]]=signature
+        return excerpt
     def injetar(self,terminal,controlador,dados):
         # O sinal "commit" da VTE dispara tambem para feed_child, e e sincrono (confirmado em teste
         # nesta sessao). Sem restaurar digitou_em, a nossa propria entrega marcava "usuario
@@ -1775,6 +1800,7 @@ class TerminalPanel(Gtk.Box):
             text=f"[MENSAGEM DE {origem}] {message}{browser_rule}{resposta}"
             self.deliver_text(entry["terminal"],text)
             self.notificar_chegada(sender,entry)
+            self.record_live_event("message",sender,entry,message)
             rotulo=sender["name"] if sender else "Central"
             set_frame_label(entry["frame"],f"{entry['label']} • msg de {rotulo}")
         return {"ok":True,"delivered":[{"id":e["id"],"name":e["name"]} for e in unique]}
@@ -1789,6 +1815,7 @@ class TerminalPanel(Gtk.Box):
         text=f"[RELATÓRIO DO SUBORDINADO {child['id']} — {child['label']}]\n{message}"  # idem: \n inicial removido
         self.deliver_text(parent["terminal"],text)
         self.notificar_chegada(child,parent)
+        self.record_live_event("message",child,parent,message)
         set_frame_label(child["frame"],f"{child['label']} • reportou")
         return {"ok":True,"delivered_to":parent["id"]}
 
@@ -2045,7 +2072,7 @@ class MainWindow(Gtk.Window):
         threading.Thread(target=trabalhar,daemon=True).start()
         return self.control_running
     def publish_mascot_state(self):
-        agents=[]; panels=[]
+        agents=[]; panels=[]; live_events=[]
         for panel in list(self.panels):
             vivos=[e for e in panel.entries if e.get("status")!="encerrado"]
             panels.append({"id":panel.panel_id,"project":panel.project.name,"directory":str(panel.directory),
@@ -2056,6 +2083,8 @@ class MainWindow(Gtk.Window):
                 controller=entry.get("mascote")
                 state=getattr(controller,"estado","offline") if entry.get("status")!="encerrado" else "offline"
                 detail=getattr(getattr(controller,"widget",None),"detalhe","")
+                excerpt=panel.capture_live_output(entry,controller) if controller and entry.get("status")!="encerrado" else ""
+                if excerpt:panel.record_live_event("output",entry,None,excerpt)
                 tokens,tokens_note=self.agent_tokens.get(entry["id"],(0,"lendo consumo…"))
                 principal=next((o for o in panel.entries if o["id"]==entry.get("parent")),None)
                 agents.append({"id":entry["id"],"panel":panel.panel_id,"project":panel.project.name,
@@ -2069,8 +2098,9 @@ class MainWindow(Gtk.Window):
                                "tokens":tokens,"tokens_note":tokens_note,"started":entry.get("started",0),
                                "parent":entry.get("parent"),"parent_name":principal["name"] if principal else "",
                                "auto_mode":bool(entry.get("auto_mode")),"browser":bool(entry.get("browser_access")),"skin_id":entry.get("skin_id","classic"),"persona_id":entry.get("persona_id","none")})
+            live_events.extend(panel.live_events[-30:])
         payload={"version":2,"heartbeat":time.time(),"running":True,"socket":str(SOCKET_PATH),"theme":self.theme_combo.get_active_id() or "dracula","mascot_skin":self.skin_combo.get_active_id() or "classic",
-                 "panels":panels,"agents":agents}
+                 "panels":panels,"agents":agents,"events":sorted(live_events,key=lambda event:event.get("ts",0))[-90:]}
         if hasattr(self,"sidebar_status"):
             alive=sum(1 for agent in agents if agent.get("status") not in ("encerrado","encerrando")); self.sidebar_status.set_text(f"●  {alive} terminal{'ais' if alive!=1 else ''} ativo{'s' if alive!=1 else ''}")
             project=self.current_project() if hasattr(self,"project_combo") else None; self.sidebar_path.set_text((project.name+" · "+str(Path(project.folders[0]))) if project else "Nenhum Ambiente")
