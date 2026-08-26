@@ -2,17 +2,32 @@
 """Central de Agentes: terminais em grade e consumo local por conta."""
 from __future__ import annotations
 
-import hashlib, json, math, os, re, shlex, signal, socket, subprocess, sys, threading, time, traceback, unicodedata, uuid
+import hashlib, json, math, os, re, shlex, shutil, signal, socket, subprocess, sys, threading, time, traceback, unicodedata, uuid
 from datetime import datetime, timezone
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from pathlib import Path
+
+# No WSLg, janelas GTK podem encerrar com erro de protocolo Wayland.
+# XWayland mantém o launcher e suas janelas auxiliares independentes e estáveis.
+if os.environ.get("WSL_DISTRO_NAME"):os.environ["GDK_BACKEND"]="x11"
+
 import gi
 gi.require_version("Gdk", "3.0"); gi.require_version("GdkPixbuf", "2.0"); gi.require_version("Gtk", "3.0"); gi.require_version("Vte", "2.91")
 gi.require_version("WebKit2","4.1")
 from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango, Vte, WebKit2
+from central_agents.models import Profile, Project
+from central_agents.paths import existing_config_file, user_config_dir
 import mascote
 import skin_store
 import persona_store
+
+def run_once(callback,*args):
+    """Executa callback de timer uma vez quando usado em GLib.idle_add.
+
+    Muitos callbacks periódicos retornam True para manter seu timeout. Repassar esse retorno
+    ao idle loop cria uma repetição sem intervalo e pode ocupar 100% da CPU.
+    """
+    callback(*args); return False
 
 def recv_all(connection, limite=8*1024*1024):
     """Drena o socket ate EOF. O cliente faz shutdown(SHUT_WR) depois de enviar, entao um
@@ -27,10 +42,17 @@ def recv_all(connection, limite=8*1024*1024):
     return b"".join(pedacos)
 
 APP_DIR = Path(__file__).resolve().parent
-PROFILES_FILE = APP_DIR / "perfis.json"
-STATE_FILE = APP_DIR / "estado.json"
+DATA_DIR = Path(os.environ.get("CENTRAL_AGENTS_DATA_DIR", "/usr/share/central-agents"))
+if not DATA_DIR.is_dir():
+    DATA_DIR = APP_DIR
+USER_CONFIG_DIR = user_config_dir()
+PROFILES_FILE = USER_CONFIG_DIR / "perfis.json"
+STATE_FILE = USER_CONFIG_DIR / "estado.json"
+LEGACY_PROFILES_FILE = APP_DIR / "perfis.json"
+LEGACY_STATE_FILE = APP_DIR / "estado.json"
 MASCOT_STATE_FILE = Path.home()/".local/state/central-agentes/mascotes.json"
 FLOATING_MASCOTS = APP_DIR/"mascotes_flutuantes.py"
+OFFICE_2D = APP_DIR/"escritorio_2d.py"
 CLAUDE_STABLE = Path.home()/".local/share/central-agentes/claude-runtime/node_modules/.bin/claude"
 ACCOUNT_BASE = Path.home()/".config/central-agentes/contas"
 # Únicos destinos aceitos para config dir de conta (incidente 18/08/2026: config_dir solto virou pasta com token dentro de um repositório).
@@ -40,15 +62,20 @@ BROWSER_SHOT_DIR = Path.home()/".local/share/central-agentes/browser-shots"
 ENV_CONTEXT_BASE = Path.home()/".local/share/central-agentes/contextos"
 RESUME_BASE = Path.home()/".local/share/central-agentes/retomadas"
 KANBAN_FILE = Path.home()/".local/share/central-agentes/kanban.json"
+WORKSPACE_USAGE_FILE = Path.home()/".local/share/central-agentes/consumo-workspaces.json"
+ARTIFACT_BASE = Path.home()/".local/share/central-agentes/arquivos"
+ARTIFACT_EXTENSIONS = {".md",".txt",".pdf",".doc",".docx",".odt",".xls",".xlsx",".ods",".csv",".ppt",".pptx",".odp",".html",".htm",".png",".jpg",".jpeg",".webp",".svg",".json",".yaml",".yml"}
+LIVE_OUTPUT_IGNORED = re.compile(r"^(?:[›>❯]\s*$|auto mode on|\? for shortcuts|paste again|esc to interrupt|\s*$)",re.I)
 KANBAN_STAGES = (("backlog","BACKLOG"),("ready","PRONTO"),("doing","EM ANDAMENTO"),
                  ("review","REVISÃO"),("done","CONCLUÍDO"))
 ESPERA_DIGITACAO = 0.30       # s entre tentativas de entregar num quadrante sendo digitado
 TETO_ESPERA_DIGITACAO = 5.0   # s de espera maxima: passando disso entrega mesmo assim, para nao perder a mensagem
 SOCKET_PATH = Path(f"/tmp/central-agentes-{os.getuid()}.sock")
-CONTROL_COMMAND = str(Path.home() / ".local/bin/central-agentes")
+CONTROL_COMMAND = shutil.which("central-agentes") or str(Path.home() / ".local/bin/central-agentes")
 MAX_AGENTS_PER_PANEL = 24
 LOCK_CONTEXT = threading.Lock()
 LOCK_WORKTREE = threading.Lock()   # git worktree add concorrente no mesmo repo colide no index.lock
+LOCK_WORKSPACE_USAGE = threading.RLock()
 MODEL_OPTIONS = {
     "claude": [
         ("", "Padrão automático"), ("opus", "Claude Opus"),
@@ -116,47 +143,39 @@ def infer_persona(role):
     if any(x in text for x in ("engenheir", "full", "backend", "frontend", "executor", "developer")):return "full-stack"
     return "none"
 
-@dataclass
-class Profile:
-    name: str
-    agent: str
-    config_dir: str
-    default_model: str = ""
-    subagent_model: str = ""
-
-@dataclass
-class Project:
-    id: str
-    name: str
-    folders: list[str]
-
 def defaults():
     return [Profile("Claude principal", "claude", str(AGENT_HOME_DIRS["claude"])),
             Profile("Codex principal", "codex", str(AGENT_HOME_DIRS["codex"]))]
 
 def load_profiles():
     try:
-        profiles=[Profile(**x) for x in json.loads(PROFILES_FILE.read_text(encoding="utf-8"))]; changed=False
+        source=existing_config_file(PROFILES_FILE,LEGACY_PROFILES_FILE)
+        profiles=[Profile(**x) for x in json.loads(source.read_text(encoding="utf-8"))]; changed=False
         for profile in profiles:
             # Incidente 18/08/2026: config_dir relativo ou fora de ACCOUNT_BASE fez o Claude Code gravar .credentials.json dentro do repositório aberto.
             safe=account_dir(profile)
             if safe!=profile.config_dir:profile.config_dir=safe; changed=True
-        if changed:save_profiles(profiles)
+        if changed or source!=PROFILES_FILE:save_profiles(profiles)
         return profiles
     except (OSError, ValueError, TypeError):
         data = defaults(); save_profiles(data); return data
 
 def save_profiles(profiles):
+    PROFILES_FILE.parent.mkdir(parents=True,exist_ok=True)
     PROFILES_FILE.write_text(json.dumps([asdict(p) for p in profiles], indent=2, ensure_ascii=False), encoding="utf-8")
 
 def load_state():
     try:
-        raw=json.loads(STATE_FILE.read_text(encoding="utf-8")); projects=[Project(**p) for p in raw.get("projects",[])]
-        return projects,raw.get("last_project"),raw.get("grid_agents",[]),raw.get("orchestration",{})
+        source=existing_config_file(STATE_FILE,LEGACY_STATE_FILE)
+        raw=json.loads(source.read_text(encoding="utf-8")); projects=[Project(**p) for p in raw.get("projects",[])]
+        result=(projects,raw.get("last_project"),raw.get("grid_agents",[]),raw.get("orchestration",{}))
+        if source!=STATE_FILE:save_state(*result)
+        return result
     except (OSError,ValueError,TypeError):
         project=Project(uuid.uuid4().hex[:8],"Projeto atual",[str(Path.cwd())]); return [project],project.id,[],{}
 
 def save_state(projects,last_project,grid_agents,orchestration=None):
+    STATE_FILE.parent.mkdir(parents=True,exist_ok=True)
     STATE_FILE.write_text(json.dumps({"projects":[asdict(p) for p in projects],"last_project":last_project,"grid_agents":grid_agents,
                                       "orchestration":orchestration or {}},indent=2,ensure_ascii=False), encoding="utf-8")
 
@@ -408,6 +427,60 @@ def normalize(text):
 def safe_name(text):
     return re.sub(r"[^a-zA-Z0-9_-]+","-",text).strip("-")[:40] or "repo"
 
+def _load_workspace_usage_unlocked():
+    try:
+        data=json.loads(WORKSPACE_USAGE_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data,dict) and isinstance(data.get("workspaces"),dict) else {"version":1,"workspaces":{}}
+    except (OSError,ValueError,TypeError):return {"version":1,"workspaces":{}}
+
+def load_workspace_usage():
+    with LOCK_WORKSPACE_USAGE:return _load_workspace_usage_unlocked()
+
+def record_workspace_usage(targets,results,now=None):
+    """Persiste o maior total observado por conta+worktree e amostras esparsas.
+
+    O ID visual muda ao retomar uma grade; a chave estável evita somar novamente o
+    histórico da mesma pasta. Amostras são limitadas e gravadas no máximo uma vez
+    por minuto durante consumo, ou a cada 15 minutos quando não há mudança.
+    """
+    now=float(now or time.time()); changed=False
+    with LOCK_WORKSPACE_USAGE:
+        data=_load_workspace_usage_unlocked(); workspaces=data.setdefault("workspaces",{})
+        for target in targets:
+            tokens=max(0,int((results.get(target["id"]) or (0,""))[0] or 0))
+            stable="\0".join((target["agent"],str(target["config"]),str(Path(target["cwd"]).resolve())))
+            record_id=hashlib.sha256(stable.encode()).hexdigest()[:20]
+            workspace=workspaces.setdefault(target["project_id"],{"name":target["project_name"],"folders":target["project_folders"],"records":{},"created_at":now})
+            workspace.update(name=target["project_name"],folders=target["project_folders"],updated_at=now)
+            records=workspace.setdefault("records",{}); record=records.get(record_id)
+            if record is None:
+                record={"id":record_id,"agent":target["agent"],"account":target["account"],"model":target["model"],"name":target["name"],"role":target["role"],
+                        "cwd":target["cwd"],"first_seen":now,"last_seen":now,"tokens":0,"samples":[]}
+                records[record_id]=record; changed=True
+            record.update(agent=target["agent"],account=target["account"],model=target["model"],name=target["name"],role=target["role"],cwd=target["cwd"],last_seen=now)
+            previous=max(0,int(record.get("tokens",0) or 0)); current=max(previous,tokens)
+            samples=record.setdefault("samples",[]); last_at=float(samples[-1]["at"] if samples else 0); last_sample_tokens=int(samples[-1]["tokens"] if samples else 0)
+            if not samples or (current>last_sample_tokens and now-last_at>=60) or now-last_at>=900:
+                samples.append({"at":now,"tokens":current,"delta":max(0,current-last_sample_tokens)}); del samples[:-500]
+                record["tokens"]=current; changed=True
+        if changed:
+            WORKSPACE_USAGE_FILE.parent.mkdir(parents=True,exist_ok=True); temporary=WORKSPACE_USAGE_FILE.with_suffix(".tmp")
+            temporary.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding="utf-8"); os.replace(temporary,WORKSPACE_USAGE_FILE)
+    return data
+
+def workspace_usage_summary(data,now=None):
+    now=float(now or time.time()); summaries=[]
+    for workspace_id,workspace in (data.get("workspaces") or {}).items():
+        records=list((workspace.get("records") or {}).values()); total=sum(int(r.get("tokens",0) or 0) for r in records)
+        recent=sum(int(s.get("delta",0) or 0) for r in records for s in r.get("samples",[]) if float(s.get("at",0) or 0)>=now-7*86400)
+        by_role={}; by_model={}
+        for record in records:
+            role=record.get("name") or record.get("role") or "Agente"; model=record.get("model") or "automático"; tokens=int(record.get("tokens",0) or 0)
+            by_role[role]=by_role.get(role,0)+tokens; by_model[model]=by_model.get(model,0)+tokens
+        summaries.append({"id":workspace_id,"name":workspace.get("name",workspace_id),"total":total,"recent":recent,"sessions":len(records),
+                          "roles":sorted(by_role.items(),key=lambda item:item[1],reverse=True),"models":sorted(by_model.items(),key=lambda item:item[1],reverse=True)})
+    return sorted(summaries,key=lambda item:item["total"],reverse=True)
+
 def default_account_dir(agent,name):
     """Caminho canônico da conta dentro de ACCOUNT_BASE (mesmo slug do diálogo de conta)."""
     return ACCOUNT_BASE/(agent or "claude")/(safe_name(name).lower() or "conta")
@@ -564,33 +637,69 @@ def set_frame_label(frame,text):
     label.set_text(text); label.set_tooltip_text(text)
 
 class BrowserPane(Gtk.Box):
-    """WebKit visível controlado pelos agentes através do socket local da Central."""
-    def __init__(self,on_close):
+    """WebKit compartilhado: controle manual do usuário e automação dos agentes."""
+    def __init__(self,on_close,on_refresh=None):
         super().__init__(orientation=Gtk.Orientation.VERTICAL,spacing=0); self.get_style_context().add_class("browser-pane")
-        bar=Gtk.Box(spacing=5,margin=5); self.target=Gtk.Label(label="◉ WEB LAB"); self.target.get_style_context().add_class("browser-title")
-        self.actor=Gtk.Label(label="aguardando agente",xalign=0); self.url=Gtk.Entry(); self.url.set_placeholder_text("http://localhost:3000")
-        go=Gtk.Button(label="IR"); close=Gtk.Button(label="×"); close.connect("clicked",lambda *_:on_close()); go.connect("clicked",lambda *_:self.open_url(self.url.get_text()))
+        self.on_refresh=on_refresh; self.updating_apps=False; self.apps=[]
+        appbar=Gtk.Box(spacing=5,margin_start=5,margin_end=5,margin_top=5); appbar.get_style_context().add_class("browser-appbar")
+        self.target=Gtk.Label(label="◉ APLICAÇÕES"); self.target.get_style_context().add_class("browser-title")
+        self.apps_combo=Gtk.ComboBoxText(); self.apps_combo.append("","Nenhuma aplicação detectada"); self.apps_combo.set_active(0); self.apps_combo.set_hexpand(True); self.apps_combo.connect("changed",self.application_changed)
+        refresh=Gtk.Button(label="↻ Detectar"); refresh.set_tooltip_text("Procurar servidores iniciados pelos agentes"); refresh.connect("clicked",lambda *_:self.on_refresh() if self.on_refresh else None)
+        close=Gtk.Button(label="×"); close.set_tooltip_text("Fechar painel de aplicações"); close.connect("clicked",lambda *_:on_close())
+        appbar.pack_start(self.target,False,False,4); appbar.pack_start(self.apps_combo,True,True,0); appbar.pack_end(close,False,False,0); appbar.pack_end(refresh,False,False,0)
+        bar=Gtk.Box(spacing=4,margin_start=5,margin_end=5,margin_top=4,margin_bottom=5); self.actor=Gtk.Label(label="controle manual",xalign=0); self.url=Gtk.Entry(); self.url.set_placeholder_text("Digite uma URL, por exemplo localhost:3000")
+        back=Gtk.Button(label="‹"); forward=Gtk.Button(label="›"); reload_button=Gtk.Button(label="↻"); external=Gtk.Button(label="↗"); go=Gtk.Button(label="IR")
+        back.set_tooltip_text("Voltar"); forward.set_tooltip_text("Avançar"); reload_button.set_tooltip_text("Recarregar"); external.set_tooltip_text("Abrir no navegador do sistema")
+        back.connect("clicked",lambda *_:self.go_back()); forward.connect("clicked",lambda *_:self.go_forward()); reload_button.connect("clicked",lambda *_:self.reload()); external.connect("clicked",self.open_external); go.connect("clicked",lambda *_:self.open_url(self.url.get_text()))
         self.url.connect("activate",lambda *_:self.open_url(self.url.get_text()))
-        bar.pack_start(self.target,False,False,4); bar.pack_start(self.actor,False,False,5); bar.pack_start(self.url,True,True,0); bar.pack_end(close,False,False,0); bar.pack_end(go,False,False,0)
-        self.web=WebKit2.WebView(); self.web.set_hexpand(True); self.web.set_vexpand(True)
+        bar.pack_start(back,False,False,0); bar.pack_start(forward,False,False,0); bar.pack_start(reload_button,False,False,0); bar.pack_start(self.url,True,True,0); bar.pack_start(go,False,False,0); bar.pack_start(external,False,False,0); bar.pack_end(self.actor,False,False,5)
+        # WebKit é caro mesmo em about:blank. Com várias sessões, criar um WebView por painel
+        # antecipadamente reservava centenas de MB. Ele nasce somente no primeiro uso.
+        self.web=None; self.web_host=Gtk.Box(); self.web_host.set_hexpand(True); self.web_host.set_vexpand(True)
+        self.web_placeholder=Gtk.Label(label="Selecione uma aplicação ou digite uma URL",justify=Gtk.Justification.CENTER); self.web_placeholder.get_style_context().add_class("browser-placeholder"); self.web_host.pack_start(self.web_placeholder,True,True,0)
+        self.pack_start(appbar,False,False,0); self.pack_start(bar,False,False,0); self.pack_start(self.web_host,True,True,0)
+    def ensure_web(self):
+        if self.web is not None:return self.web
+        self.web_host.remove(self.web_placeholder); self.web=WebKit2.WebView(); self.web.set_hexpand(True); self.web.set_vexpand(True)
         settings=self.web.get_settings(); settings.set_enable_developer_extras(True)
-        self.web.connect("notify::uri",lambda view,_p:self.url.set_text(view.get_uri() or ""))
-        self.pack_start(bar,False,False,0); self.pack_start(self.web,True,True,0)
+        self.web.connect("notify::uri",lambda view,_p:self.url.set_text(view.get_uri() or "")); self.web_host.pack_start(self.web,True,True,0); self.web_host.show_all(); return self.web
+    def current_uri(self):return self.web.get_uri() if self.web is not None else ""
+    def go_back(self):
+        if self.web is not None and self.web.can_go_back():self.web.go_back()
+    def go_forward(self):
+        if self.web is not None and self.web.can_go_forward():self.web.go_forward()
+    def reload(self):
+        if self.web is not None:self.web.reload()
+    def set_apps(self,apps):
+        current=self.apps_combo.get_active_id(); self.updating_apps=True; self.apps=list(apps); self.apps_combo.remove_all()
+        if apps:
+            for app in apps:self.apps_combo.append(app["url"],app["label"])
+            self.apps_combo.set_active_id(current if any(app["url"]==current for app in apps) else apps[0]["url"])
+        else:self.apps_combo.append("","Nenhuma aplicação detectada"); self.apps_combo.set_active(0)
+        self.updating_apps=False
+    def application_changed(self,combo):
+        url=combo.get_active_id()
+        if not self.updating_apps and url:self.actor.set_text("selecionada por você"); self.open_url(url)
     def open_url(self,url):
         url=(url or "about:blank").strip()
         if "://" not in url and not url.startswith("about:"):url="http://"+url
-        self.web.load_uri(url)
+        self.ensure_web().load_uri(url)
+    def open_external(self,_button):
+        url=self.current_uri() or self.url.get_text()
+        if url:
+            try:subprocess.Popen(["xdg-open",url],start_new_session=True)
+            except OSError as error:print(f"Não foi possível abrir {url}: {error}",file=sys.stderr)
     def javascript(self,script,callback):
         def finished(view,result,_data=None):
             try:callback({"ok":True,"result":view.evaluate_javascript_finish(result).to_string()})
             except Exception as error:callback({"ok":False,"error":str(error)})
-        self.web.evaluate_javascript(script,-1,None,None,None,finished,None)
+        self.ensure_web().evaluate_javascript(script,-1,None,None,None,finished,None)
     def execute(self,request,callback):
         command=request.get("browser_command")
         if command=="open":self.open_url(request.get("url")); callback({"ok":True,"url":request.get("url")}); return
-        if command=="reload":self.web.reload(); callback({"ok":True}); return
+        if command=="reload":self.reload(); callback({"ok":True}); return
         if command=="back":
-            if self.web.can_go_back():self.web.go_back()
+            self.go_back()
             callback({"ok":True}); return
         if command=="snapshot":
             script="""(()=>JSON.stringify({title:document.title,url:location.href,elements:[...document.querySelectorAll('a,button,input,textarea,select,[role=button]')].slice(0,120).map((e,i)=>({i,tag:e.tagName.toLowerCase(),text:(e.innerText||e.value||e.getAttribute('aria-label')||e.placeholder||'').trim().slice(0,160),selector:e.id?'#'+CSS.escape(e.id):e.tagName.toLowerCase()+':nth-of-type('+([...e.parentElement.children].filter(x=>x.tagName===e.tagName).indexOf(e)+1)+')'}))}))()"""
@@ -604,7 +713,7 @@ class BrowserPane(Gtk.Box):
             def shot_done(view,result,_data=None):
                 try:view.get_snapshot_finish(result).write_to_png(str(path)); callback({"ok":True,"path":str(path)})
                 except Exception as error:callback({"ok":False,"error":str(error)})
-            self.web.get_snapshot(WebKit2.SnapshotRegion.FULL_DOCUMENT,WebKit2.SnapshotOptions.NONE,None,shot_done,None); return
+            self.ensure_web().get_snapshot(WebKit2.SnapshotRegion.FULL_DOCUMENT,WebKit2.SnapshotOptions.NONE,None,shot_done,None); return
         else:callback({"ok":False,"error":"Comando de navegador desconhecido"}); return
         self.javascript(script,callback)
 
@@ -681,6 +790,9 @@ class TerminalPanel(Gtk.Box):
         self.panel_id=(resume_snapshot or {}).get("session_id") or uuid.uuid4().hex[:10]
         self.session_name=session_name or (resume_snapshot or {}).get("session_name") or "Sessão"
         self.project=project; self.directory=Path(project.folders[0]); self.entries=[]; self.closed=False
+        # Feed compacto consumido pelo Escritório 2D. Guarda somente eventos recentes e
+        # pequenos trechos já lidos pelo mascote; nunca duplica o scrollback do VTE.
+        self.live_events=[]; self.live_event_sequence=0; self.live_output_signatures={}
         self.orchestration=orchestration or {}; self.profiles=list(profiles or [])
         self.roster_signature=""; self.roster_sync_timer=None
         self.cycle_minutes=int(self.orchestration.get("cycle_minutes",45) or 45)
@@ -691,10 +803,20 @@ class TerminalPanel(Gtk.Box):
         self.grid = Gtk.Box(); self.grid.set_hexpand(True); self.grid.set_vexpand(True)
         self.layout_tree=None; self.pane_ratios={}; self.current_columns=0; self.current_layout_signature=None; self.featured_agent_id=None; self.reflow_pending=None
         self.overlay_grade=Gtk.Overlay(); self.overlay_grade.add(self.grid)
-        self.browser=BrowserPane(self.hide_browser); self.browser.set_no_show_all(True); self.browser.hide()
+        self.browser=BrowserPane(self.hide_browser,self.refresh_running_apps); self.browser.set_no_show_all(True); self.browser.hide()
         self.split=Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL); self.split.pack1(self.overlay_grade,True,False); self.split.pack2(self.browser,True,False)
         panel_shell=Gtk.Box(); panel_shell.get_style_context().add_class("panel-shell")
-        panel_content=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=0,margin=10); panel_content.get_style_context().add_class("panel-content"); panel_content.pack_start(self.split,True,True,0)
+        panel_content=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=0,margin=10); panel_content.get_style_context().add_class("panel-content")
+        self.artifact_revealer=Gtk.Revealer(); self.artifact_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_UP); self.artifact_revealer.set_transition_duration(140)
+        artifact_box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=3); artifact_box.get_style_context().add_class("artifact-shelf")
+        artifact_header=Gtk.Box(spacing=5); self.artifact_toggle=Gtk.ToggleButton(label="▸  ARQUIVOS DA SESSÃO  0"); self.artifact_toggle.set_tooltip_text("Entregas e documentos produzidos pelos agentes nesta sessão")
+        self.artifact_toggle.get_style_context().add_class("artifact-toggle"); self.artifact_toggle.connect("toggled",self.toggle_artifacts)
+        artifact_folder=Gtk.Button(label="Abrir pasta"); artifact_folder.set_tooltip_text("Abrir o repositório de arquivos desta sessão"); artifact_folder.get_style_context().add_class("artifact-folder"); artifact_folder.connect("clicked",self.open_artifact_folder)
+        self.apps_button=Gtk.Button(label="◉ Aplicações · 0"); self.apps_button.set_tooltip_text("Abrir navegador e alternar entre aplicações executadas pelos agentes"); self.apps_button.get_style_context().add_class("apps-button"); self.apps_button.connect("clicked",self.open_apps_panel)
+        artifact_header.pack_start(self.artifact_toggle,True,True,0); artifact_header.pack_end(artifact_folder,False,False,0); artifact_header.pack_end(self.apps_button,False,False,0)
+        self.build_artifact_explorer(); self.artifact_revealer.add(self.artifact_explorer)
+        self.workspace_pane=Gtk.Paned(orientation=Gtk.Orientation.VERTICAL); self.workspace_pane.pack1(self.split,True,False); self.workspace_pane.pack2(self.artifact_revealer,False,False)
+        artifact_box.pack_start(artifact_header,False,False,0); panel_content.pack_start(self.workspace_pane,True,True,0); panel_content.pack_end(artifact_box,False,False,0)
         panel_shell.pack_start(panel_content,True,True,0)
         self.root_overlay=Gtk.Overlay(); self.root_overlay.get_style_context().add_class("panel-root"); self.root_overlay.add(panel_shell)
         self.pack_start(self.root_overlay,True,True,0)
@@ -719,14 +841,22 @@ class TerminalPanel(Gtk.Box):
         else:
             for profile,model,name,role,auto_mode,browser_access,skin_id,persona_id in sessions:
                 self.add_agent(profile,model=model,display_name=name,role=role,auto_mode=auto_mode,browser_access=browser_access,skin_id=skin_id,persona_id=persona_id)
-        self.animador=mascote.Animador(embedded_host,self.controladores)
+        # O próprio painel informa visibilidade ao animador. Usar a MainWindow aqui fazia
+        # sessões escondidas no Gtk.Stack continuarem desenhando todos os mascotes.
+        self.animador=mascote.Animador(self,self.controladores)
         alternar=Gtk.ToggleButton(label="Mascotes"); alternar.set_active(True)
         alternar.set_tooltip_text("Mostra ou esconde o mascote de estado de cada agente")
         alternar.connect("toggled",self.alternar_mascotes)
         self.overlay_grade.connect("size-allocate",self.window_resized)
         self.connect("destroy",self.panel_destroyed)
         GLib.timeout_add_seconds(15,self.update_cycle_status)
-        GLib.timeout_add_seconds(120,self.autosave_resume)
+        GLib.timeout_add_seconds(300,self.autosave_resume)
+        # idle_add repete IMEDIATAMENTE enquanto o callback devolve True. refresh_artifacts,
+        # refresh_running_apps e refresh_agent_tokens são callbacks de timer (True = continuar),
+        # portanto precisam ser embrulhados para a primeira execução retornar False.
+        self.artifact_signature=None; self.artifact_count=0; self.artifact_scanning=False; self.apps_scanning=False; self.running_apps=[]
+        GLib.timeout_add_seconds(15,self.refresh_artifacts); GLib.idle_add(run_once,self.refresh_artifacts)
+        GLib.timeout_add_seconds(20,self.refresh_running_apps); GLib.idle_add(run_once,self.refresh_running_apps)
         self.apply_theme(self.orchestration.get("theme","dracula"))
         embedded_host.attach_panel(self)
     def panel_visible(self):
@@ -785,12 +915,267 @@ class TerminalPanel(Gtk.Box):
         for controlador in self.controladores:
             # no_show_all evita que o show_all() de um subordinado novo reacenda mascotes desligados
             controlador.widget.set_no_show_all(not mostrar); controlador.widget.set_visible(mostrar)
-    def show_browser(self,actor):
-        self.browser.set_no_show_all(False); self.browser.show_all(); self.browser.actor.set_text(f"por {actor['name']}")
+    def show_browser(self,actor=None):
+        self.browser.set_no_show_all(False); self.browser.show_all(); self.browser.actor.set_text(f"por {actor['name']}" if actor else "controle manual")
         def arrange():self.split.set_position(max(430,int(self.get_allocated_width()*.62))); self.reflow(); return False
         GLib.idle_add(arrange)
+    def open_apps_panel(self,_button=None):
+        self.show_browser(); self.refresh_running_apps()
+    @staticmethod
+    def process_app_name(cwd,root,process):
+        current=cwd
+        while True:
+            package=current/"package.json"
+            if package.is_file():
+                try:
+                    name=json.loads(package.read_text(encoding="utf-8")).get("name")
+                    if name:return name
+                except (OSError,ValueError,TypeError):pass
+            if current==root or current.parent==current:break
+            current=current.parent
+        return cwd.name or process
+    def detect_running_apps(self):
+        """Associa sockets locais ao cwd das worktrees; não exibe serviços alheios."""
+        roots=[]
+        for entry in self.entries:
+            for raw in entry.get("folders") or []:
+                try:root=Path(raw).resolve()
+                except OSError:continue
+                roots.append((entry.get("name") or "Agente",root))
+        if not roots:return []
+        try:lines=subprocess.run(["ss","-H","-ltnp"],text=True,capture_output=True,timeout=4).stdout.splitlines()
+        except (OSError,subprocess.TimeoutExpired):return []
+        apps={}
+        for line in lines:
+            pid_match=re.search(r"pid=(\d+)",line); fields=line.split()
+            if not pid_match or len(fields)<4:continue
+            local=fields[3]; port_match=re.search(r":(\d+)$",local)
+            if not port_match:continue
+            port=int(port_match.group(1)); pid=int(pid_match.group(1))
+            if port<1024:continue
+            try:cwd=Path(f"/proc/{pid}/cwd").resolve(); command=Path(f"/proc/{pid}/comm").read_text(encoding="utf-8").strip()
+            except OSError:continue
+            owner=None; matched_root=None
+            for agent,root in roots:
+                try:inside=cwd==root or cwd.is_relative_to(root)
+                except (OSError,ValueError):inside=False
+                if inside:owner=agent; matched_root=root; break
+            if not owner:continue
+            name=self.process_app_name(cwd,matched_root,command); url=f"http://127.0.0.1:{port}"
+            apps[url]={"url":url,"port":port,"pid":pid,"process":command,"cwd":str(cwd),"agent":owner,"name":name,"label":f"{name}  ·  :{port}  ·  {owner}"}
+        return sorted(apps.values(),key=lambda app:(app["agent"].lower(),app["port"]))
+    def refresh_running_apps(self):
+        if self.closed:return False
+        if self.apps_scanning:return True
+        self.apps_scanning=True
+        def scan():
+            try:apps=self.detect_running_apps()
+            except Exception:traceback.print_exc(); apps=[]
+            GLib.idle_add(self.apply_running_apps,apps)
+        threading.Thread(target=scan,daemon=True).start(); return True
+    def apply_running_apps(self,apps):
+        self.apps_scanning=False
+        if self.closed:return False
+        self.running_apps=apps; self.apps_button.set_label(f"◉ Aplicações · {len(apps)}"); current=self.browser.current_uri() or ""
+        self.browser.set_apps(apps)
+        if self.browser.get_visible() and apps and (not current or current=="about:blank"):self.browser.open_url(apps[0]["url"])
+        return False
     def hide_browser(self):
         self.browser.hide(); self.browser.set_no_show_all(True); GLib.idle_add(self.reflow_after_resize)
+    def build_artifact_explorer(self):
+        """Explorer integrado: entregas + árvores das worktrees + preview local."""
+        self.artifact_explorer=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=0); self.artifact_explorer.set_size_request(-1,360); self.artifact_explorer.get_style_context().add_class("artifact-explorer")
+        toolbar=Gtk.Box(spacing=6,margin_start=8,margin_end=6,margin_top=4,margin_bottom=4); toolbar.get_style_context().add_class("artifact-toolbar")
+        title=Gtk.Label(label="EXPLORADOR",xalign=0); title.get_style_context().add_class("artifact-title")
+        self.artifact_location=Gtk.Label(label="Selecione um arquivo para visualizar",xalign=0); self.artifact_location.set_ellipsize(Pango.EllipsizeMode.MIDDLE); self.artifact_location.get_style_context().add_class("artifact-location")
+        self.artifact_copy=Gtk.Button(label="Copiar caminho"); self.artifact_copy.set_sensitive(False); self.artifact_copy.connect("clicked",self.copy_artifact_path)
+        self.artifact_external=Gtk.Button(label="Abrir externamente"); self.artifact_external.set_sensitive(False); self.artifact_external.connect("clicked",lambda _b:self.open_artifact(None,self.preview_path) if self.preview_path else None)
+        toolbar.pack_start(title,False,False,0); toolbar.pack_start(self.artifact_location,True,True,0); toolbar.pack_end(self.artifact_external,False,False,0); toolbar.pack_end(self.artifact_copy,False,False,0)
+        self.artifact_store=Gtk.TreeStore(str,str,str,bool,bool) # ícone, nome, caminho, diretório, carregado
+        self.artifact_tree=Gtk.TreeView(model=self.artifact_store); self.artifact_tree.set_headers_visible(False); self.artifact_tree.set_enable_search(True); self.artifact_tree.set_search_column(1); self.artifact_tree.get_style_context().add_class("artifact-tree")
+        column=Gtk.TreeViewColumn(); icon=Gtk.CellRendererPixbuf(); text=Gtk.CellRendererText(); text.set_property("ellipsize",Pango.EllipsizeMode.MIDDLE); column.pack_start(icon,False); column.add_attribute(icon,"icon-name",0); column.pack_start(text,True); column.add_attribute(text,"text",1); self.artifact_tree.append_column(column)
+        self.artifact_tree.connect("row-expanded",self.expand_artifact_tree); self.artifact_tree.connect("row-activated",self.activate_artifact_tree); self.artifact_tree.connect("cursor-changed",self.select_artifact_tree)
+        targets=[Gtk.TargetEntry.new("text/uri-list",0,0),Gtk.TargetEntry.new("x-special/gnome-copied-files",0,1),Gtk.TargetEntry.new("text/plain",0,2),Gtk.TargetEntry.new("UTF8_STRING",0,2)]
+        self.artifact_tree.enable_model_drag_source(Gdk.ModifierType.BUTTON1_MASK,targets,Gdk.DragAction.COPY); self.artifact_tree.connect("drag-data-get",self.artifact_tree_drag_data)
+        tree_scroll=Gtk.ScrolledWindow(); tree_scroll.set_policy(Gtk.PolicyType.AUTOMATIC,Gtk.PolicyType.AUTOMATIC); tree_scroll.set_min_content_width(275); tree_scroll.add(self.artifact_tree)
+        self.preview_path=None; self.preview_stack=Gtk.Stack(); self.preview_stack.get_style_context().add_class("artifact-preview")
+        empty=Gtk.Label(label="Selecione um arquivo na árvore\n\nCódigo, documentos de texto e imagens abrem aqui.",justify=Gtk.Justification.CENTER); empty.get_style_context().add_class("artifact-empty"); self.preview_stack.add_named(empty,"empty")
+        self.preview_text=Gtk.TextView(); self.preview_text.set_editable(False); self.preview_text.set_cursor_visible(True); self.preview_text.set_monospace(True); self.preview_text.set_wrap_mode(Gtk.WrapMode.NONE); self.preview_text.set_left_margin(10); self.preview_text.set_right_margin(10); self.preview_text.set_top_margin(8); self.preview_text.get_style_context().add_class("artifact-code")
+        text_scroll=Gtk.ScrolledWindow(); text_scroll.set_policy(Gtk.PolicyType.AUTOMATIC,Gtk.PolicyType.AUTOMATIC); text_scroll.add(self.preview_text); self.preview_stack.add_named(text_scroll,"text")
+        self.preview_image=Gtk.Image(); image_box=Gtk.Box(); image_box.set_halign(Gtk.Align.CENTER); image_box.set_valign(Gtk.Align.CENTER); image_box.pack_start(self.preview_image,True,True,12); image_scroll=Gtk.ScrolledWindow(); image_scroll.add_with_viewport(image_box); self.preview_stack.add_named(image_scroll,"image")
+        self.preview_message=Gtk.Label(justify=Gtk.Justification.CENTER); self.preview_message.set_line_wrap(True); self.preview_stack.add_named(self.preview_message,"message"); self.preview_stack.set_visible_child_name("empty")
+        split=Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL); split.pack1(tree_scroll,False,False); split.pack2(self.preview_stack,True,False); split.set_position(320)
+        self.artifact_explorer.pack_start(toolbar,False,False,0); self.artifact_explorer.pack_start(split,True,True,0)
+    def copy_artifact_path(self,_button):
+        if self.preview_path:Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(str(self.preview_path),-1)
+    def add_explorer_path(self,parent,label,path,icon=None):
+        path=Path(path); is_dir=path.is_dir(); node=self.artifact_store.append(parent,[icon or ("folder-symbolic" if is_dir else self.artifact_icon(path)),label,str(path),is_dir,not is_dir])
+        if is_dir:self.artifact_store.append(node,["","","",False,True])
+        return node
+    def rebuild_artifact_tree(self,artifacts):
+        self.artifact_store.clear(); delivery=self.artifact_store.append(None,["folder-documents-symbolic",f"ENTREGAS DA SESSÃO  ({len(artifacts)})","",True,True]); owners={}
+        for owner,path,_mtime,_size in artifacts:
+            group=owners.get(owner)
+            if group is None:group=self.artifact_store.append(delivery,["avatar-default-symbolic",owner,"",True,True]); owners[owner]=group
+            self.add_explorer_path(group,path.name,path)
+        repos=self.artifact_store.append(None,["folder-symbolic","WORKTREES GIT DOS AGENTES","",True,True]); seen=set()
+        for entry in self.entries:
+            worktrees=entry.get("worktrees") or []
+            roots=[(item.get("path"),item.get("branch")) for item in worktrees] or [(folder,"") for folder in entry.get("folders") or []]
+            for raw,branch in roots:
+                if not raw or (entry["id"],raw) in seen:continue
+                seen.add((entry["id"],raw)); label=f"{entry.get('name','Agente')}  ·  {Path(raw).name}"+(f"  [{branch}]" if branch else "")
+                self.add_explorer_path(repos,label,raw,"folder-symbolic")
+        self.artifact_tree.expand_row(Gtk.TreePath.new_from_indices([0]),False); self.artifact_tree.expand_row(Gtk.TreePath.new_from_indices([1]),False)
+    def expand_artifact_tree(self,_view,tree_iter,_path):
+        if self.artifact_store.get_value(tree_iter,4):return
+        folder=Path(self.artifact_store.get_value(tree_iter,2)); child=self.artifact_store.iter_children(tree_iter)
+        while child:
+            self.artifact_store.remove(child); child=self.artifact_store.iter_children(tree_iter)
+        ignored={".git","node_modules","dist","build",".next","coverage","__pycache__",".cache","vendor"}
+        try:children=sorted((p for p in folder.iterdir() if p.name not in ignored),key=lambda p:(not p.is_dir(),p.name.lower()))
+        except OSError:children=[]
+        for child_path in children[:800]:self.add_explorer_path(tree_iter,child_path.name,child_path)
+        self.artifact_store.set_value(tree_iter,4,True)
+    def activate_artifact_tree(self,_view,tree_path,_column):
+        tree_iter=self.artifact_store.get_iter(tree_path); raw=self.artifact_store.get_value(tree_iter,2)
+        if not raw:return
+        path=Path(raw)
+        if path.is_dir():
+            if self.artifact_tree.row_expanded(tree_path):self.artifact_tree.collapse_row(tree_path)
+            else:self.artifact_tree.expand_row(tree_path,False)
+        else:self.preview_artifact(path)
+    def select_artifact_tree(self,_view):
+        model,tree_iter=self.artifact_tree.get_selection().get_selected()
+        if not tree_iter:return
+        raw=model.get_value(tree_iter,2)
+        if raw and Path(raw).is_file():self.preview_artifact(Path(raw))
+    def preview_artifact(self,path):
+        self.preview_path=path; self.artifact_location.set_text(str(path)); self.artifact_copy.set_sensitive(True); self.artifact_external.set_sensitive(True)
+        extension=path.suffix.lower()
+        if extension in {".png",".jpg",".jpeg",".webp"}:
+            try:
+                pixbuf=GdkPixbuf.Pixbuf.new_from_file(str(path)); width,height=pixbuf.get_width(),pixbuf.get_height(); scale=min(1.0,1100/max(width,1),650/max(height,1))
+                if scale<1:pixbuf=pixbuf.scale_simple(max(1,int(width*scale)),max(1,int(height*scale)),GdkPixbuf.InterpType.BILINEAR)
+                self.preview_image.set_from_pixbuf(pixbuf); self.preview_stack.set_visible_child_name("image"); return
+            except GLib.Error:pass
+        if extension in ARTIFACT_EXTENSIONS|{".py",".js",".jsx",".ts",".tsx",".css",".scss",".sql",".sh",".toml",".ini",".env",".xml"}:
+            try:
+                if path.stat().st_size>2*1024*1024:raise ValueError("Arquivo acima de 2 MB")
+                content=path.read_text(encoding="utf-8",errors="replace"); numbered="\n".join(f"{number:>5} │ {line}" for number,line in enumerate(content.splitlines(),1)); self.preview_text.get_buffer().set_text(numbered); self.preview_stack.set_visible_child_name("text"); return
+            except (OSError,ValueError) as error:self.preview_message.set_text(f"Não foi possível gerar o preview.\n{error}")
+        else:self.preview_message.set_text(f"Preview interno indisponível para {extension or 'este tipo de arquivo'}.\nUse “Abrir externamente”.")
+        self.preview_stack.set_visible_child_name("message")
+    def artifact_tree_drag_data(self,_tree,_context,data,info,_time):
+        model,tree_iter=self.artifact_tree.get_selection().get_selected()
+        if not tree_iter:return
+        raw=model.get_value(tree_iter,2)
+        if raw and Path(raw).is_file():self.artifact_drag_data(None,None,data,info,_time,Path(raw))
+    def artifact_session_dir(self):
+        return ARTIFACT_BASE/f"{safe_name(self.project.name)}-{self.project.id}"/self.panel_id
+    def toggle_artifacts(self,button):
+        active=button.get_active(); self.artifact_revealer.set_reveal_child(active)
+        button.set_label(f"{'▾' if active else '▸'}  EXPLORADOR  ·  {self.artifact_count} ENTREGAS")
+        if active:
+            height=max(260,min(480,int(self.get_allocated_height()*.42))); self.artifact_explorer.set_size_request(-1,height)
+            GLib.idle_add(lambda:(self.workspace_pane.set_position(max(220,self.workspace_pane.get_allocated_height()-height)),False)[1])
+            self.artifact_signature=None; self.refresh_artifacts()
+    def open_artifact_folder(self,_button=None):
+        folder=self.artifact_session_dir(); folder.mkdir(parents=True,exist_ok=True)
+        try:subprocess.Popen(["xdg-open",str(folder)],start_new_session=True)
+        except OSError as error:print(f"Não foi possível abrir {folder}: {error}",file=sys.stderr)
+    def open_artifact(self,_button,path):
+        try:subprocess.Popen(["xdg-open",str(path)],start_new_session=True)
+        except OSError as error:print(f"Não foi possível abrir {path}: {error}",file=sys.stderr)
+    def artifact_drag_data(self,_row,_context,data,info,_time,path):
+        """Publica o arquivo como arquivo real (URI), com texto apenas como fallback.
+
+        Chromium/Electron (incluindo Slack) negocia text/uri-list; Nautilus também aceita
+        o alvo especial do GNOME. Oferecer os dois evita que o destino receba só o caminho.
+        """
+        uri=path.resolve().as_uri()
+        if info==0:data.set_uris([uri])
+        elif info==1:data.set(data.get_target(),8,("copy\n"+uri+"\n").encode("utf-8"))
+        else:data.set_text(str(path.resolve()),-1)
+    def artifact_drag_begin(self,_row,context,path):
+        Gtk.drag_set_icon_name(context,self.artifact_icon(path),12,12)
+    def artifact_row_click(self,_row,event,path):
+        if event.button==1 and event.type==Gdk.EventType._2BUTTON_PRESS:self.open_artifact(None,path)
+        return False
+    @staticmethod
+    def artifact_icon(path):
+        extension=path.suffix.lower()
+        if extension in {".png",".jpg",".jpeg",".webp",".svg"}:return "image-x-generic-symbolic"
+        if extension==".pdf":return "application-pdf-symbolic"
+        if extension in {".xls",".xlsx",".ods",".csv"}:return "x-office-spreadsheet-symbolic"
+        if extension in {".ppt",".pptx",".odp"}:return "x-office-presentation-symbolic"
+        if extension in {".doc",".docx",".odt"}:return "x-office-document-symbolic"
+        if extension in {".html",".htm",".json",".yaml",".yml"}:return "text-x-script-symbolic"
+        return "text-x-generic-symbolic"
+    def discover_artifacts(self,full_git_scan=False):
+        """Entrega oficial + documentos alterados no Git, sem varrer node_modules inteiros."""
+        found={}
+        session_root=self.artifact_session_dir()
+        if session_root.is_dir():
+            try:
+                for path in session_root.rglob("*"):
+                    if not path.is_file() or path.suffix.lower() not in ARTIFACT_EXTENSIONS:continue
+                    try:resolved=path.resolve(); stat=resolved.stat(); relative=resolved.relative_to(session_root.resolve())
+                    except (OSError,ValueError):continue
+                    owner=(relative.parts[0].rsplit("-",1)[0] if len(relative.parts)>1 else "Sessão anterior").replace("-"," ")
+                    found[str(resolved)]=(owner,resolved,stat.st_mtime,stat.st_size)
+            except OSError:pass
+        for entry in self.entries:
+            owner=entry.get("name") or entry["profile"].name; paths=[]; output=Path(entry.get("artifact_dir") or self.artifact_session_dir()/f"{safe_name(owner)}-{entry['id']}")
+            if output.is_dir():
+                try:paths.extend(p for p in output.rglob("*") if p.is_file() and p.suffix.lower() in ARTIFACT_EXTENSIONS)
+                except OSError:pass
+            if not full_git_scan:
+                for path in paths:
+                    try:resolved=path.resolve(); stat=resolved.stat()
+                    except OSError:continue
+                    found[str(resolved)]=(owner,resolved,stat.st_mtime,stat.st_size)
+                continue
+            roots=set()
+            for folder in entry.get("folders") or []:
+                try:
+                    result=subprocess.run(["git","-C",folder,"rev-parse","--show-toplevel"],text=True,capture_output=True,timeout=2)
+                    if result.returncode==0:roots.add(Path(result.stdout.strip()))
+                except (OSError,subprocess.TimeoutExpired):pass
+            for root in roots:
+                try:
+                    status=subprocess.run(["git","-C",str(root),"status","--porcelain","--untracked-files=all"],text=True,capture_output=True,timeout=3).stdout
+                    for line in status.splitlines():
+                        raw=line[3:].strip().strip('"'); raw=raw.split(" -> ")[-1]; candidate=root/raw
+                        if candidate.is_file() and candidate.suffix.lower() in ARTIFACT_EXTENSIONS:paths.append(candidate)
+                    committed=subprocess.run(["git","-C",str(root),"log",f"--since=@{int(entry.get('started',time.time()))}","--name-only","--pretty=format:"],text=True,capture_output=True,timeout=3).stdout
+                    for raw in committed.splitlines():
+                        candidate=root/raw.strip()
+                        if candidate.is_file() and candidate.suffix.lower() in ARTIFACT_EXTENSIONS:paths.append(candidate)
+                except (OSError,subprocess.TimeoutExpired):pass
+            for path in paths:
+                try:resolved=path.resolve(); stat=resolved.stat()
+                except OSError:continue
+                found[str(resolved)]=(owner,resolved,stat.st_mtime,stat.st_size)
+        return sorted(found.values(),key=lambda item:item[2],reverse=True)
+    def refresh_artifacts(self):
+        if self.closed:return False
+        if self.artifact_scanning:return True
+        self.artifact_scanning=True; full_git_scan=self.artifact_toggle.get_active()
+        def scan():
+            try:artifacts=self.discover_artifacts(full_git_scan)
+            except Exception:
+                traceback.print_exc(); artifacts=[]
+            GLib.idle_add(self.apply_artifacts,artifacts)
+        threading.Thread(target=scan,daemon=True).start(); return True
+    def apply_artifacts(self,artifacts):
+        self.artifact_scanning=False
+        if self.closed:return False
+        workspace_signature=tuple((entry["id"],tuple(entry.get("folders") or ()),tuple((w.get("path"),w.get("branch")) for w in entry.get("worktrees") or ())) for entry in self.entries)
+        signature=(tuple((str(path),mtime,size,owner) for owner,path,mtime,size in artifacts),workspace_signature)
+        if signature==self.artifact_signature:return False
+        self.artifact_signature=signature
+        self.artifact_count=len(artifacts); self.rebuild_artifact_tree(artifacts[:200]); arrow="▾" if self.artifact_toggle.get_active() else "▸"; self.artifact_toggle.set_label(f"{arrow}  EXPLORADOR  ·  {len(artifacts)} ENTREGAS"); self.artifact_explorer.show_all(); return False
     def browser_projectile(self,entry):
         source=entry.get("mascote").widget if entry.get("mascote") else None
         if not source or not source.get_mapped() or not self.browser.target.get_mapped():return
@@ -810,14 +1195,17 @@ class TerminalPanel(Gtk.Box):
         display_name=display_name or role or profile.name
         label=f"{prefix}{display_name}"+(f" — {role}" if role and role!=display_name else "")+f" • {profile.agent}"
         frame = Gtk.Frame(); set_frame_label(frame,label); frame.set_hexpand(True); frame.set_vexpand(True)
-        term = Vte.Terminal(); term.set_scrollback_lines(20000); term.set_font_scale(.84)
+        # Dez terminais com 20 mil linhas retinham muita memória de glyph/layout. O histórico
+        # operacional continua confortável com 8 mil linhas e reduz bastante o custo por sessão.
+        term = Vte.Terminal(); term.set_scrollback_lines(8000); term.set_font_scale(.84)
         # VTE 0.76 sempre adapta a visualização ao redimensionar; o setter antigo foi
         # descontinuado e só produzia DeprecationWarning na abertura.
         term.set_size(24,6); term.set_size_request(80,60); term.set_hexpand(True); term.set_vexpand(True)
         foreground=Gdk.RGBA(); foreground.parse("#f8f8f2"); background=Gdk.RGBA(); background.parse("#191a21"); cursor=Gdk.RGBA(); cursor.parse("#ff79c6"); bold=Gdk.RGBA(); bold.parse("#8be9fd")
         term.set_colors(foreground,background,[]); term.set_color_cursor(cursor); term.set_color_bold(bold)
-        term.set_tooltip_text("Ctrl+V/Ctrl+Shift+V cola texto; imagens são salvas e têm o caminho colado")
+        term.set_tooltip_text("Ctrl+V/Ctrl+Shift+V ou botão direito cola texto; prints são salvos e têm o caminho colado")
         term.connect("key-press-event",self.paste_clipboard)
+        term.connect("button-press-event",self.terminal_context_menu)
         config_dir=account_dir(profile)  # nunca o valor cru do perfil: o cwd aqui é a pasta do projeto (incidente 18/08/2026)
         skin_id=skin_store.get(skin_id or self.orchestration.get("mascot_skin","classic"))["id"]
         camada,controlador=mascote.envolver(term,skin_id)  # skin pertence ao agente, não à grade
@@ -849,6 +1237,7 @@ class TerminalPanel(Gtk.Box):
             controlador.widget.set_no_show_all(True)  # subordinado nasce escondido se os mascotes estao desligados
         Path(config_dir).mkdir(parents=True,exist_ok=True)
         active_model=model or profile.default_model
+        artifact_dir=self.artifact_session_dir()/f"{safe_name(display_name)}-{session_id}"; artifact_dir.mkdir(parents=True,exist_ok=True)
         # o quadrante entra na grade ja, com status "preparando"; os git worktree add vao para uma
         # thread. Antes rodavam no main loop: medido 0,16 s (repo de 503 MB) e 0,39 s (1,3 GB) por
         # repositorio, ou seja ~6,6 s de UI congelada num spawn --count 12 com dois repos — e
@@ -857,7 +1246,7 @@ class TerminalPanel(Gtk.Box):
                "plain":[],"frame":frame,"terminal":term,"label":label,"name":display_name,
                "role":role or "Agente geral","status":"preparando","mascote":controlador,"skin_id":skin_id,"persona_id":persona_store.get(persona_id)["id"],"auto_mode":bool(auto_mode),"browser_access":bool(browser_access),
                "started":time.time(),"pid":None,"pause_button":pause,"configure_button":configure,"live_status":live_status,
-               "feature_button":feature,"drag_handle":move}
+               "feature_button":feature,"drag_handle":move,"artifact_dir":str(artifact_dir)}
         reorder_targets=[Gtk.TargetEntry.new("application/x-central-agent",Gtk.TargetFlags.SAME_APP,0)]
         move.drag_source_set(Gdk.ModifierType.BUTTON1_MASK,reorder_targets,Gdk.DragAction.MOVE)
         move.connect("drag-data-get",lambda _w,_ctx,data,_info,_time,s=session_id:data.set_text(s,-1))
@@ -901,7 +1290,7 @@ class TerminalPanel(Gtk.Box):
             if profile.agent=="claude":env = GLib.environ_setenv(env,"DISABLE_AUTOUPDATER","1",True)
             for key,value in (("CENTRAL_AGENT_SOCKET",str(SOCKET_PATH)),("CENTRAL_AGENT_PANEL",self.panel_id),
                               ("CENTRAL_AGENT_SESSION",session_id),("CENTRAL_AGENT_TYPE",profile.agent),
-                              ("CENTRAL_AGENT_BROWSER","1" if browser_access else "0")):
+                              ("CENTRAL_AGENT_BROWSER","1" if browser_access else "0"),("CENTRAL_AGENTS_OUTPUT_DIR",str(artifact_dir))):
                 env = GLib.environ_setenv(env,key,value,True)
             guide = ("Você está na Central de Agentes e pode criar qualquer quantidade de subordinados visíveis. "
                      f"Quando necessário, execute: {CONTROL_COMMAND} spawn --count N --agent same --prompt 'tarefa'. "
@@ -915,6 +1304,9 @@ class TerminalPanel(Gtk.Box):
             guide += (f" O Pipeline persistente do Ambiente é a fonte oficial das demandas: `{CONTROL_COMMAND} task list` consulta o quadro; "
                       f"`{CONTROL_COMMAND} task list --mine` mostra apenas suas tarefas; "
                       f"`{CONTROL_COMMAND} task move T-ID doing|review|done` atualiza o cartão. Não declare uma demanda concluída sem movê-la para `done`.")
+            guide += (f" REPOSITÓRIO DE ARQUIVOS DA SESSÃO: {artifact_dir}. Todo documento ou artefato destinado ao usuário "
+                      "(relatório, especificação, PDF, planilha, apresentação, imagem ou HTML) deve ser salvo ou copiado para essa pasta ao concluir. "
+                      "Código-fonte continua na worktree. Informe o caminho final na resposta; a Central exibirá o arquivo na gaveta 📎 Arquivos.")
             if is_master:
                 policy=self.orchestration.get("policy","balanced"); policy_text=ORCHESTRATION_POLICIES.get(policy,ORCHESTRATION_POLICIES["balanced"])[1]
                 objective=self.orchestration.get("objective","").strip() or "Aguarde o objetivo do usuário."
@@ -986,6 +1378,9 @@ class TerminalPanel(Gtk.Box):
         ctrl=bool(event.state&Gdk.ModifierType.CONTROL_MASK)
         shift=bool(event.state&Gdk.ModifierType.SHIFT_MASK)
         if not ctrl or key not in ("v","V") or (key=="V" and not shift):return False
+        return self.paste_clipboard_content(terminal)
+    def paste_clipboard_content(self,terminal):
+        """Cola texto ou materializa um print e cola seu caminho no terminal."""
         clipboard=Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
         if clipboard.wait_is_image_available():
             image=clipboard.wait_for_image()
@@ -1007,6 +1402,16 @@ class TerminalPanel(Gtk.Box):
         # feed_child cru mandava texto multilinha como uma sequencia de Enters, e cada quebra de
         # linha submetia um pedaco do prompt para o agente
         terminal.paste_clipboard()
+        return True
+    def terminal_context_menu(self,terminal,event):
+        if event.button!=Gdk.BUTTON_SECONDARY:return False
+        terminal.grab_focus()
+        menu=Gtk.Menu(); paste=Gtk.MenuItem(label="Colar")
+        paste.set_tooltip_text("Para prints, salva a imagem e cola o caminho do arquivo")
+        paste.connect("activate",lambda _item:self.paste_clipboard_content(terminal)); menu.append(paste)
+        copy=Gtk.MenuItem(label="Copiar seleção"); copy.set_sensitive(bool(terminal.get_has_selection()))
+        copy.connect("activate",lambda _item:terminal.copy_clipboard_format(Vte.Format.TEXT)); menu.append(copy)
+        menu.show_all(); menu.connect("deactivate",lambda widget:widget.destroy()); menu.popup_at_pointer(event)
         return True
     def agent_exited(self,_terminal,status,entry):
         entry["status"]="encerrado"; set_frame_label(entry["frame"],f"{entry['label']} • encerrado ({status})")
@@ -1241,6 +1646,26 @@ class TerminalPanel(Gtk.Box):
         else:self.deiconify(); self.present()
         entry["terminal"].grab_focus(); set_frame_label(entry["frame"],f"{entry['label']} • em foco")
         return {"ok":True,"id":entry["id"]}
+    def project_details(self):
+        """Snapshot sob demanda para o quadro da sala; nada é varrido no heartbeat."""
+        kanban=load_kanban(); project_area=kanban.get("projects",{}).get(self.project.id,{})
+        pipeline_id=project_area.get("active_pipeline","default"); pipeline=project_area.get("pipelines",{}).get(pipeline_id,{})
+        files=[]
+        for owner,path,modified,size in self.discover_artifacts(False)[:200]:
+            files.append({"owner":owner,"path":str(path),"name":path.name,"size":size,"modified":modified,"extension":path.suffix.lower()})
+        agents=[]
+        for entry in self.entries:
+            agents.append({"id":entry["id"],"name":entry.get("name",entry["profile"].name),"role":entry.get("role","Agente geral"),
+                "agent":entry["profile"].agent,"account":entry["profile"].name,"model":entry.get("model") or "automático",
+                "status":entry.get("status","ativo"),"branch":", ".join(worktree.get("branch","") for worktree in entry.get("worktrees") or [])})
+        context_file=ENV_CONTEXT_BASE/safe_name(self.project.id)/"contexto-ambiente.md"
+        return {"ok":True,"project":{"id":self.project.id,"name":self.project.name,"folders":list(self.project.folders),
+            "session_id":self.panel_id,"session_name":self.session_name,"cycle_left":max(0,int(self.cycle_deadline-time.monotonic())),
+            "artifact_folder":str(self.artifact_session_dir()),"context_file":str(context_file) if context_file.is_file() else "",
+            "objective":self.orchestration.get("objective",""),"policy":self.orchestration.get("policy","balanced"),
+            "cycle_minutes":self.cycle_minutes,"compact":bool(self.orchestration.get("compact",True))},
+            "pipeline":{"id":pipeline_id,"name":pipeline.get("name","Fluxo padrão"),"tasks":list(pipeline.get("tasks",[]))},
+            "files":files,"agents":agents}
     def encerrar_processo(self,entry,forte=False):
         pid=entry.get("pid")
         if not pid:return False
@@ -1289,6 +1714,27 @@ class TerminalPanel(Gtk.Box):
         return [e for e in self.entries if e is not sender and e.get("status") not in ("encerrado","preparando","pausado","encerrando")]
     def controlador_de(self,terminal):
         return next((c for c in self.controladores if c.terminal is terminal),None)
+    def record_live_event(self,kind,source=None,target=None,text=""):
+        clean=" ".join(str(text or "").split()).strip()
+        if not clean:return
+        self.live_event_sequence+=1
+        self.live_events.append({"id":f"{self.panel_id}-{self.live_event_sequence}","ts":time.time(),
+            "panel":self.panel_id,"kind":kind,"from_id":source.get("id","") if source else "user",
+            "from_name":source.get("name","") if source else "Você",
+            "to_id":target.get("id","") if target else "","to_name":target.get("name","") if target else "",
+            "text":clean[:280]})
+        del self.live_events[:-160]
+    def capture_live_output(self,entry,controller):
+        """Extrai uma fala curta da cauda que o mascote já mantém em memória."""
+        raw=getattr(controller,"cauda","") or ""
+        lines=[" ".join(line.strip().split()) for line in raw.splitlines() if line.strip()]
+        lines=[line for line in lines if not LIVE_OUTPUT_IGNORED.search(line)]
+        if not lines:return ""
+        excerpt=" ".join(lines[-3:])[-280:]
+        signature=(entry["id"],excerpt)
+        if self.live_output_signatures.get(entry["id"])==signature:return ""
+        self.live_output_signatures[entry["id"]]=signature
+        return excerpt
     def injetar(self,terminal,controlador,dados):
         # O sinal "commit" da VTE dispara tambem para feed_child, e e sincrono (confirmado em teste
         # nesta sessao). Sem restaurar digitou_em, a nossa propria entrega marcava "usuario
@@ -1380,6 +1826,7 @@ class TerminalPanel(Gtk.Box):
             text=f"[MENSAGEM DE {origem}] {message}{browser_rule}{resposta}"
             self.deliver_text(entry["terminal"],text)
             self.notificar_chegada(sender,entry)
+            self.record_live_event("message",sender,entry,message)
             rotulo=sender["name"] if sender else "Central"
             set_frame_label(entry["frame"],f"{entry['label']} • msg de {rotulo}")
         return {"ok":True,"delivered":[{"id":e["id"],"name":e["name"]} for e in unique]}
@@ -1394,6 +1841,7 @@ class TerminalPanel(Gtk.Box):
         text=f"[RELATÓRIO DO SUBORDINADO {child['id']} — {child['label']}]\n{message}"  # idem: \n inicial removido
         self.deliver_text(parent["terminal"],text)
         self.notificar_chegada(child,parent)
+        self.record_live_event("message",child,parent,message)
         set_frame_label(child["frame"],f"{child['label']} • reportou")
         return {"ok":True,"delivered_to":parent["id"]}
 
@@ -1429,18 +1877,19 @@ class MainWindow(Gtk.Window):
         for key,title_text,subtitle,page in pages:
             view_title="Pipeline operacional" if key=="pipeline" else title_text
             self.page_stack.add_named(page,key); button=Gtk.ToggleButton(label=title_text); button.nav_label=title_text; button.nav_icon={"grade":"⚙","pipeline":"▦","consumo":"◴"}[key]; button.set_tooltip_text(title_text); button.get_style_context().add_class("sidebar-item"); button.connect("clicked",self.select_page,key,view_title,subtitle); self.sidebar_nav.pack_start(button,False,False,0); self.nav_buttons.append((key,button,view_title,subtitle))
+        self.office_button=Gtk.Button(label="Escritório 2D"); self.office_button.nav_label="Escritório 2D"; self.office_button.nav_icon="▣"; self.office_button.set_tooltip_text("Abrir o escritório 2D dos agentes"); self.office_button.get_style_context().add_class("sidebar-item"); self.office_button.connect("clicked",self.open_2d_office); self.sidebar_nav.pack_start(self.office_button,False,False,0)
         self.session_card=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=5); self.session_card.get_style_context().add_class("sidebar-session"); session_label=Gtk.Label(label="SESSÃO",xalign=0); session_label.get_style_context().add_class("sidebar-caption"); self.sidebar_status=Gtk.Label(label="●  Nenhum terminal ativo",xalign=0); self.sidebar_status.get_style_context().add_class("sidebar-status"); self.sidebar_path=Gtk.Label(label="Ambiente local",xalign=0); self.sidebar_path.set_line_wrap(True); self.sidebar_path.get_style_context().add_class("sidebar-path"); self.theme_totem=Gtk.Label(xalign=0); self.theme_totem.get_style_context().add_class("theme-totem"); self.session_card.pack_start(session_label,False,False,0); self.session_card.pack_start(self.sidebar_status,False,False,0); self.session_card.pack_start(self.sidebar_path,False,False,0); self.session_card.pack_start(self.theme_totem,False,False,0); self.sidebar.pack_end(self.session_card,False,False,0)
         self.sidebar_collapsed=bool(self.saved_orchestration.get("sidebar_collapsed",False)); self.set_sidebar_collapsed(self.sidebar_collapsed,persist=False)
         self.apply_theme(self.theme_combo.get_active_id() or "dracula",persist=False)
         self.select_page(None,"grade","Configuração","Monte a equipe, escolha contas e defina o objetivo")
         self.control_socket = None; self.control_running = True; self.start_control_server()
         self.connect("destroy", self.stop_control_server)
-        GLib.timeout_add_seconds(10, self.refresh_usage)
+        GLib.timeout_add_seconds(30, self.refresh_usage)
         GLib.timeout_add_seconds(5,self.refresh_sessions_list_ticker)
         self.agent_tokens={}; self.tokens_running=False
-        GLib.timeout_add(400,self.publish_mascot_state)
-        GLib.timeout_add_seconds(6,self.refresh_agent_tokens)
-        GLib.idle_add(self.refresh_agent_tokens)
+        GLib.timeout_add_seconds(1,self.publish_mascot_state)
+        GLib.timeout_add_seconds(30,self.refresh_agent_tokens)
+        GLib.idle_add(run_once,self.refresh_agent_tokens)
         self.publish_mascot_state()
     def select_page(self,_button,key,title,subtitle):
         if getattr(self,"selecting_page",False):return
@@ -1453,6 +1902,7 @@ class MainWindow(Gtk.Window):
             for page_key,button,_title,_subtitle in self.nav_buttons:
                 expected=page_key==key
                 if button.get_active()!=expected:button.set_active(expected)
+            if key=="consumo":self.refresh_usage(); self.refresh_agent_tokens()
         finally:self.selecting_page=False
     def attach_panel(self,panel):
         # O rótulo precisa identificar a sessão, não só o Ambiente: com várias sessões concorrentes
@@ -1483,6 +1933,7 @@ class MainWindow(Gtk.Window):
         if collapsed:context.add_class("sidebar-collapsed")
         self.sidebar.set_size_request(66 if collapsed else 238,-1); self.brand_logo.set_visible(not collapsed); self.brand_logo.set_no_show_all(collapsed); self.brand_text.set_visible(not collapsed); self.brand_text.set_no_show_all(collapsed); self.session_card.set_visible(not collapsed); self.session_card.set_no_show_all(collapsed); self.sidebar_toggle.set_label("›" if collapsed else "‹")
         for _key,button,_title,_subtitle in self.nav_buttons:button.set_label(button.nav_icon if collapsed else button.nav_label)
+        self.office_button.set_label(self.office_button.nav_icon if collapsed else self.office_button.nav_label)
         if persist:self.persist_state()
     def update_panel_caption(self,panel,minutes):
         key="panel-"+panel.panel_id; subtitle=f"{len(panel.entries)} agentes em execução · ciclo {minutes} min · {panel.directory}"
@@ -1617,19 +2068,28 @@ class MainWindow(Gtk.Window):
     def open_floating_mascots(self,_button=None):
         try:subprocess.Popen([sys.executable,str(FLOATING_MASCOTS)],cwd=str(Path.home()),start_new_session=True)
         except OSError as error:self.message(f"Não foi possível abrir os mascotes: {error}")
+    def open_2d_office(self,_button=None):
+        if not OFFICE_2D.is_file():
+            return self.message("O Escritório 2D não está disponível nesta instalação. Atualize a Central de Agentes e tente novamente.")
+        try:subprocess.Popen([sys.executable,str(OFFICE_2D)],cwd=str(Path.home()),start_new_session=True)
+        except OSError as error:self.message(f"Não foi possível abrir o Escritório 2D: {error}")
     def refresh_agent_tokens(self):
         """Le o consumo de cada agente numa thread: o parse dos jsonl (medido em ~200 ms com
         historico grande) travava a janela se rodasse no laço principal."""
         if self.tokens_running: return self.control_running
-        alvos=[(entry["id"],entry["profile"].agent,account_dir(entry["profile"]),
-                (entry.get("folders") or [str(panel.directory)])[0])
+        alvos=[{"id":entry["id"],"agent":entry["profile"].agent,"config":str(account_dir(entry["profile"])),
+                "cwd":(entry.get("folders") or [str(panel.directory)])[0],"account":entry["profile"].name,
+                "model":entry.get("model") or entry["profile"].default_model or "automático",
+                "name":entry.get("name") or entry["profile"].name,"role":entry.get("role") or "Agente geral",
+                "project_id":panel.project.id,"project_name":panel.project.name,"project_folders":list(panel.project.folders)}
                for panel in list(self.panels) for entry in panel.entries]
         if not alvos:
             self.agent_tokens={}; return self.control_running
         self.tokens_running=True
         def trabalhar():
             resultado={}; indices={}
-            for agent_id,agent,config,cwd in alvos:
+            for target in alvos:
+                agent_id,agent,config,cwd=target["id"],target["agent"],target["config"],target["cwd"]
                 try:
                     if agent=="claude": resultado[agent_id]=claude_agent_usage(config,cwd)
                     elif agent=="codex":
@@ -1637,16 +2097,18 @@ class MainWindow(Gtk.Window):
                         resultado[agent_id]=indices[config].get(str(Path(cwd)),(0,"nenhuma sessão local ainda"))
                     else: resultado[agent_id]=(0,"este agente não grava consumo local")
                 except (OSError,ValueError) as erro: resultado[agent_id]=(0,f"falha ao ler: {erro}")
+            try:record_workspace_usage(alvos,resultado)
+            except OSError as erro:print(f"Falha ao salvar histórico de tokens: {erro}",file=sys.stderr)
             def aplicar():
-                self.agent_tokens=resultado; self.tokens_running=False; return False
+                self.agent_tokens=resultado; self.tokens_running=False; self.refresh_workspace_usage_view(); return False
             GLib.idle_add(aplicar)
         threading.Thread(target=trabalhar,daemon=True).start()
         return self.control_running
     def publish_mascot_state(self):
-        agents=[]; panels=[]
+        agents=[]; panels=[]; live_events=[]
         for panel in list(self.panels):
             vivos=[e for e in panel.entries if e.get("status")!="encerrado"]
-            panels.append({"id":panel.panel_id,"project":panel.project.name,"directory":str(panel.directory),
+            panels.append({"id":panel.panel_id,"project":panel.project.name,"project_id":panel.project.id,"folders":list(panel.project.folders),"directory":str(panel.directory),
                            "title":panel.get_title(),"total":len(panel.entries),"alive":len(vivos),
                            "cycle_left":max(0,int(panel.cycle_deadline-time.monotonic())),
                            "tokens":sum(self.agent_tokens.get(e["id"],(0,""))[0] for e in panel.entries)})
@@ -1654,6 +2116,8 @@ class MainWindow(Gtk.Window):
                 controller=entry.get("mascote")
                 state=getattr(controller,"estado","offline") if entry.get("status")!="encerrado" else "offline"
                 detail=getattr(getattr(controller,"widget",None),"detalhe","")
+                excerpt=panel.capture_live_output(entry,controller) if controller and entry.get("status")!="encerrado" else ""
+                if excerpt:panel.record_live_event("output",entry,None,excerpt)
                 tokens,tokens_note=self.agent_tokens.get(entry["id"],(0,"lendo consumo…"))
                 principal=next((o for o in panel.entries if o["id"]==entry.get("parent")),None)
                 agents.append({"id":entry["id"],"panel":panel.panel_id,"project":panel.project.name,
@@ -1667,8 +2131,9 @@ class MainWindow(Gtk.Window):
                                "tokens":tokens,"tokens_note":tokens_note,"started":entry.get("started",0),
                                "parent":entry.get("parent"),"parent_name":principal["name"] if principal else "",
                                "auto_mode":bool(entry.get("auto_mode")),"browser":bool(entry.get("browser_access")),"skin_id":entry.get("skin_id","classic"),"persona_id":entry.get("persona_id","none")})
+            live_events.extend(panel.live_events[-30:])
         payload={"version":2,"heartbeat":time.time(),"running":True,"socket":str(SOCKET_PATH),"theme":self.theme_combo.get_active_id() or "dracula","mascot_skin":self.skin_combo.get_active_id() or "classic",
-                 "panels":panels,"agents":agents}
+                 "panels":panels,"agents":agents,"events":sorted(live_events,key=lambda event:event.get("ts",0))[-90:]}
         if hasattr(self,"sidebar_status"):
             alive=sum(1 for agent in agents if agent.get("status") not in ("encerrado","encerrando")); self.sidebar_status.set_text(f"●  {alive} terminal{'ais' if alive!=1 else ''} ativo{'s' if alive!=1 else ''}")
             project=self.current_project() if hasattr(self,"project_combo") else None; self.sidebar_path.set_text((project.name+" · "+str(Path(project.folders[0]))) if project else "Nenhum Ambiente")
@@ -1747,6 +2212,14 @@ class MainWindow(Gtk.Window):
             if panel is None: response={"ok":False,"error":erro}
             elif request.get("action")=="browser":
                 panel.browser_request(request,complete); deferred=True
+            elif request.get("action")=="project_details":
+                deferred=True
+                def read_project():
+                    try:result=panel.project_details()
+                    except Exception as error:
+                        traceback.print_exc(); result={"ok":False,"error":f"Não foi possível montar a visão do projeto: {error}"}
+                    GLib.idle_add(run_once,complete,result)
+                threading.Thread(target=read_project,daemon=True).start()
             elif request.get("action")=="task": response=self.kanban_request(panel,request)
             elif request.get("action")=="spawn": response=panel.spawn_request(request,self.profiles)
             elif request.get("action")=="report": response=panel.report_request(request)
@@ -1774,7 +2247,8 @@ class MainWindow(Gtk.Window):
             try:SOCKET_PATH.unlink(missing_ok=True)
             except OSError:pass
     def sessions_page(self):
-        page=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=12,margin=18); page.get_style_context().add_class("page-surface"); row=Gtk.Box(spacing=8); row.get_style_context().add_class("section-toolbar")
+        viewport=Gtk.ScrolledWindow(); viewport.set_policy(Gtk.PolicyType.NEVER,Gtk.PolicyType.AUTOMATIC); viewport.get_style_context().add_class("configuration-viewport")
+        page=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=12,margin=18); page.get_style_context().add_class("page-surface"); viewport.add(page); row=Gtk.Box(spacing=8); row.get_style_context().add_class("section-toolbar")
         self.project_combo=Gtk.ComboBoxText(); self.reload_projects()
         self.project_combo.connect("changed",self.project_changed)
         row.pack_start(Gtk.Label(label="Workspace"),False,False,0); row.pack_start(self.project_combo,True,True,0); page.pack_start(row,False,False,0)
@@ -1799,7 +2273,11 @@ class MainWindow(Gtk.Window):
         personas_button=Gtk.Button(label="Personas…"); personas_button.set_tooltip_text("Criar ou instalar System Prompts da comunidade"); personas_button.connect("clicked",self.manage_personas); bar.pack_start(personas_button,False,False,0)
         skins_button=Gtk.Button(label="Visuais…"); skins_button.set_tooltip_text("Aparência dos mascotes"); skins_button.connect("clicked",self.manage_skins); bar.pack_start(skins_button,False,False,0)
         self.terminal_count_label=Gtk.Label(xalign=0); self.terminal_count_label.get_style_context().add_class("section-note"); bar.pack_start(self.terminal_count_label,True,True,8); left.pack_start(bar,False,False,0)
-        self.session_list=Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE); scroll=Gtk.ScrolledWindow(); scroll.get_style_context().add_class("agents-scroll"); scroll.add(self.session_list); left.pack_start(scroll,True,True,0)
+        self.session_list=Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE); self.session_list.set_activate_on_single_click(True); self.session_list.set_homogeneous(True); self.session_list.set_row_spacing(10); self.session_list.set_column_spacing(10); self.session_list.set_min_children_per_line(1); self.session_list.set_max_children_per_line(4); self.session_list.get_style_context().add_class("agent-card-grid")
+        self.session_list.connect("child-activated",lambda _flow,child:self.edit_session_dialog(child._central_spec) if hasattr(child,"_central_spec") else None)
+        # A grade precisa declarar sua altura natural. Um ScrolledWindow aninhado era comprimido
+        # até quase zero quando a lista de sessões também estava visível.
+        left.pack_start(self.session_list,False,False,0)
         launch_row=Gtk.Box(spacing=8); self.session_name_entry=Gtk.Entry(); self.session_name_entry.set_placeholder_text("Nome desta sessão (ex.: Sessão 2 · tarde)"); self.session_name_entry.set_hexpand(True)
         launch_row.pack_start(self.session_name_entry,True,True,0)
         launch=Gtk.Button(label="＋ Abrir nova sessão"); launch.set_tooltip_text("Abre um novo painel dividido; sessões já abertas continuam rodando"); launch.get_style_context().add_class("suggested-action"); launch.connect("clicked",self.launch); launch_row.pack_start(launch,False,False,0)
@@ -1809,7 +2287,7 @@ class MainWindow(Gtk.Window):
         sessions_note=Gtk.Label(xalign=0,label="Cada sessão preserva seus próprios agentes, worktrees e histórico. Abra quantas quiser.")
         sessions_note.set_line_wrap(True); sessions_note.get_style_context().add_class("section-note"); sessions_box.pack_start(sessions_note,False,False,0)
         self.sessions_list_box=Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE); self.sessions_list_box.get_style_context().add_class("agents-scroll")
-        sessions_scroll=Gtk.ScrolledWindow(); sessions_scroll.set_min_content_height(160); sessions_scroll.set_policy(Gtk.PolicyType.NEVER,Gtk.PolicyType.AUTOMATIC); sessions_scroll.add(self.sessions_list_box)
+        sessions_scroll=Gtk.ScrolledWindow(); sessions_scroll.set_min_content_height(220); sessions_scroll.set_policy(Gtk.PolicyType.NEVER,Gtk.PolicyType.AUTOMATIC); sessions_scroll.add(self.sessions_list_box)
         sessions_box.pack_start(sessions_scroll,True,True,0); sessions_frame.add(sessions_box); left.pack_start(sessions_frame,False,False,0)
         summary=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=12); summary.get_style_context().add_class("summary-card"); heading=Gtk.Label(label="RESUMO DA GRADE",xalign=0); heading.get_style_context().add_class("summary-heading"); summary.pack_start(heading,False,False,0)
         metrics=Gtk.Grid(column_spacing=10,row_spacing=10); metrics.set_column_homogeneous(True); metrics.set_hexpand(True); self.summary_active=Gtk.Label(); self.summary_paused=Gtk.Label(); self.summary_cycle=Gtk.Label(); self.summary_accounts=Gtk.Label()
@@ -1826,7 +2304,7 @@ class MainWindow(Gtk.Window):
         else:
             for agent in ("claude","codex"):self.add_session(agent)
         self.refresh_sessions_list(); self.refresh_grid_summary()
-        return page
+        return viewport
     def refresh_grid_summary(self):
         if not hasattr(self,"summary_active"):return
         active=[s for s in self.session_specs if s["enabled"].get_active()]; paused=len(self.session_specs)-len(active); accounts=[]
@@ -1864,17 +2342,19 @@ class MainWindow(Gtk.Window):
         if not live and not saved:
             empty=Gtk.Label(label="Nenhuma sessão aberta ou salva ainda. Abra uma sessão nova acima.",margin=10); empty.set_line_wrap(True); self.sessions_list_box.add(empty)
         for panel in live:
-            row=Gtk.ListBoxRow(); card=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=4,margin=8); card.get_style_context().add_class("agent-card")
-            ativos=sum(1 for e in panel.entries if e.get("status")not in("encerrado",)); title=Gtk.Label(label=f"●  {panel.session_name}",xalign=0); title.get_style_context().add_class("summary-heading"); card.pack_start(title,False,False,0)
-            info=Gtk.Label(label=f"{ativos}/{len(panel.entries)} agente(s) ativo(s) · ciclo {panel.cycle_minutes} min",xalign=0); info.get_style_context().add_class("section-note"); card.pack_start(info,False,False,0)
-            actions=Gtk.Box(spacing=6); open_button=Gtk.Button(label="Abrir"); open_button.connect("clicked",lambda _b,p=panel:self.show_panel(p)); actions.pack_start(open_button,False,False,0)
-            close_button=Gtk.Button(label="Encerrar"); close_button.get_style_context().add_class("danger-action"); close_button.connect("clicked",lambda _b,p=panel:self.close_session(p)); actions.pack_start(close_button,False,False,0)
+            row=Gtk.ListBoxRow(); card=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=9,margin=10); card.get_style_context().add_class("environment-session-card")
+            ativos=sum(1 for e in panel.entries if e.get("status")not in("encerrado",)); top=Gtk.Box(spacing=8)
+            title=Gtk.Label(label=panel.session_name,xalign=0); title.set_ellipsize(Pango.EllipsizeMode.END); title.get_style_context().add_class("environment-session-title")
+            state=Gtk.Label(label="● EM EXECUÇÃO"); state.get_style_context().add_class("environment-session-live"); top.pack_start(title,True,True,0); top.pack_end(state,False,False,0); card.pack_start(top,False,False,0)
+            info=Gtk.Label(label=f"{ativos} de {len(panel.entries)} agentes ativos   •   ciclo de {panel.cycle_minutes} min   •   sessão independente",xalign=0); info.set_line_wrap(True); info.get_style_context().add_class("section-note"); card.pack_start(info,False,False,0)
+            actions=Gtk.Box(spacing=7); open_button=Gtk.Button(label="Abrir painel"); open_button.get_style_context().add_class("suggested-action"); open_button.connect("clicked",lambda _b,p=panel:self.show_panel(p)); actions.pack_start(open_button,False,False,0)
+            close_button=Gtk.Button(label="Encerrar e salvar"); close_button.get_style_context().add_class("danger-action"); close_button.connect("clicked",lambda _b,p=panel:self.close_session(p)); actions.pack_start(close_button,False,False,0)
             card.pack_start(actions,False,False,0); row.add(card); self.sessions_list_box.add(row)
         for saved_session in saved:
-            row=Gtk.ListBoxRow(); card=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=4,margin=8); card.get_style_context().add_class("agent-card"); card.get_style_context().add_class("agent-disabled")
+            row=Gtk.ListBoxRow(); card=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=9,margin=10); card.get_style_context().add_class("environment-session-card"); card.get_style_context().add_class("agent-disabled")
             when=time.strftime("%d/%m %H:%M",time.localtime(saved_session.get("saved_at",0)))
-            title=Gtk.Label(label=f"○  {saved_session.get('session_name','Sessão')}",xalign=0); title.get_style_context().add_class("summary-heading"); card.pack_start(title,False,False,0)
-            info=Gtk.Label(label=f"encerrada · salva em {when} · {len(saved_session.get('agents',[]))} agente(s) · {saved_session.get('open_tasks',0)} demanda(s) aberta(s)",xalign=0); info.set_line_wrap(True); info.get_style_context().add_class("section-note"); card.pack_start(info,False,False,0)
+            top=Gtk.Box(spacing=8); title=Gtk.Label(label=saved_session.get('session_name','Sessão'),xalign=0); title.set_ellipsize(Pango.EllipsizeMode.END); title.get_style_context().add_class("environment-session-title"); state=Gtk.Label(label="○ CHECKPOINT"); state.get_style_context().add_class("environment-session-saved"); top.pack_start(title,True,True,0); top.pack_end(state,False,False,0); card.pack_start(top,False,False,0)
+            info=Gtk.Label(label=f"Salva em {when}   •   {len(saved_session.get('agents',[]))} agentes   •   {saved_session.get('open_tasks',0)} demandas abertas",xalign=0); info.set_line_wrap(True); info.get_style_context().add_class("section-note"); card.pack_start(info,False,False,0)
             actions=Gtk.Box(spacing=6); resume_button=Gtk.Button(label="Retomar em nova sessão"); resume_button.get_style_context().add_class("suggested-action"); resume_button.connect("clicked",lambda _b,s=saved_session:self.resume_session(s)); actions.pack_start(resume_button,False,False,0)
             delete_button=Gtk.Button(label="Excluir"); delete_button.get_style_context().add_class("danger-action"); delete_button.connect("clicked",lambda _b,s=saved_session:self.discard_saved_session(s)); actions.pack_start(delete_button,False,False,0)
             card.pack_start(actions,False,False,0); row.add(card); self.sessions_list_box.add(row)
@@ -2039,11 +2519,25 @@ class MainWindow(Gtk.Window):
         self.persist_state(); self.session_list.show_all()
     def accounts_page(self):
         page=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=12,margin=18); page.get_style_context().add_class("page-surface"); bar=Gtk.Box(spacing=8); bar.get_style_context().add_class("section-toolbar")
-        add=Gtk.Button(label="Adicionar conta"); add.connect("clicked",self.add_profile); refresh=Gtk.Button(label="Atualizar consumo"); refresh.connect("clicked",lambda _b:self.refresh_usage())
+        add=Gtk.Button(label="Adicionar conta"); add.connect("clicked",self.add_profile); refresh=Gtk.Button(label="Atualizar consumo"); refresh.connect("clicked",lambda _b:(self.refresh_usage(),self.refresh_agent_tokens()))
         bar.pack_start(add,False,False,0); bar.pack_start(refresh,False,False,0); page.pack_start(bar,False,False,0)
+        self.workspace_usage_overview=Gtk.Label(xalign=0); self.workspace_usage_overview.set_line_wrap(True); self.workspace_usage_overview.set_selectable(True); self.workspace_usage_overview.get_style_context().add_class("workspace-usage-overview"); page.pack_start(self.workspace_usage_overview,False,False,0)
         self.claude_overview=Gtk.Label(xalign=0); self.claude_overview.set_line_wrap(True); self.claude_overview.get_style_context().add_class("usage-overview"); page.pack_start(self.claude_overview,False,False,0)
         self.usage_list=Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE); scroll=Gtk.ScrolledWindow(); scroll.add(self.usage_list); page.pack_start(scroll,True,True,0)
-        self.refresh_usage(); return page
+        self.refresh_workspace_usage_view(); self.refresh_usage(); return page
+    def refresh_workspace_usage_view(self):
+        if not hasattr(self,"workspace_usage_overview"):return
+        summaries=workspace_usage_summary(load_workspace_usage())
+        if not summaries:
+            self.workspace_usage_overview.set_markup("<b>CONSUMO POR AMBIENTE</b>\n<span size='small'>O histórico começará quando uma grade registrar sua primeira chamada.</span>")
+            return
+        lines=["<b>CONSUMO POR AMBIENTE // HISTÓRICO LOCAL</b>"]
+        for item in summaries[:8]:
+            roles=" · ".join(f"{name}: {short_num(tokens)}" for name,tokens in item["roles"][:3]) or "sem agentes contabilizados"
+            models=" · ".join(f"{name}: {short_num(tokens)}" for name,tokens in item["models"][:2])
+            lines.append(f"<b>{GLib.markup_escape_text(item['name'])}</b>  {short_num(item['total'])} tokens acumulados · {short_num(item['recent'])} registrados em 7 dias · {item['sessions']} execução(ões)")
+            lines.append(f"<span size='small'>Maiores consumos: {GLib.markup_escape_text(roles)}"+(f"   |   Modelos: {GLib.markup_escape_text(models)}" if models else "")+"</span>")
+        self.workspace_usage_overview.set_markup("\n".join(lines)); self.workspace_usage_overview.set_tooltip_text(f"Histórico salvo em {WORKSPACE_USAGE_FILE}")
     def reload_projects(self):
         if not hasattr(self,"project_combo"):return
         self.project_combo.remove_all()
@@ -2062,8 +2556,8 @@ class MainWindow(Gtk.Window):
                 self.last_project=updated.id; self.reload_projects(); self.persist_state()
         dlg.destroy()
     def add_session(self,agent,saved=None):
-        saved=saved or {}; row=Gtk.ListBoxRow(); row.get_style_context().add_class("agent-row")
-        outer=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=10); outer.get_style_context().add_class("agent-card"); outer.get_style_context().add_class(f"agent-{agent}")
+        saved=saved or {}; row=Gtk.FlowBoxChild(); row.set_hexpand(False); row.get_style_context().add_class("agent-card-grid-child")
+        outer=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=9,margin=12); outer.set_size_request(248,218); outer.set_hexpand(False); outer.get_style_context().add_class("agent-card"); outer.get_style_context().add_class("agent-compact-card"); outer.get_style_context().add_class(f"agent-{agent}")
         combo=Gtk.ComboBoxText()
         for i,p in enumerate(self.profiles):
             if p.agent==agent:combo.append(str(i),p.name)
@@ -2098,31 +2592,71 @@ class MainWindow(Gtk.Window):
         inferred=bool(re.search(r"front|full.?stack|qa|design",saved.get("name","")+" "+saved.get("role",""),re.I))
         browser_access.set_active(bool(saved.get("browser_access",inferred))); browser_access.set_tooltip_text("Permite controlar o navegador embutido no painel")
         browser_access.get_style_context().add_class("browser-mode")
-        new_account=Gtk.Button(label="+ conta"); new_account.get_style_context().add_class("card-action"); new_account.connect("clicked",self.add_profile_for_agent,agent,combo)
-        remove=Gtk.Button(label="×"); remove.set_tooltip_text("Remover agente"); remove.get_style_context().add_class("danger-action"); remove.connect("clicked",self.remove_session,row,combo)
-        header.pack_start(badge,False,False,0); header.pack_start(provider_label,True,True,0); header.pack_end(remove,False,False,0); header.pack_end(new_account,False,False,0); header.pack_end(enabled,False,False,2); header.pack_end(status,False,False,0)
-        if agent in ("codex","gemini"):header.pack_end(auto_mode,False,False,5)
-        header.pack_end(browser_access,False,False,5)
-        fields=Gtk.Grid(column_spacing=10,row_spacing=7); fields.set_column_homogeneous(True)
-        def field(label,widget):
-            box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=3); caption=Gtk.Label(label=label.upper(),xalign=0); caption.get_style_context().add_class("field-caption")
-            box.pack_start(caption,False,False,0); box.pack_start(widget,False,False,0); return box
-        fields.attach(field("Conta",combo),0,0,1,1); fields.attach(field("Modelo",model),1,0,1,1)
-        fields.attach(field("Nome na grade",name),0,1,1,1); fields.attach(field("Função",role),1,1,1,1)
-        fields.attach(field("Persona / System Prompt",persona),0,2,2,1)
-        fields.attach(field("Visual do mascote",skin),0,3,2,1)
-        outer.pack_start(header,False,False,0); outer.pack_start(fields,False,False,0)
+        new_account=Gtk.Button(label="＋ Adicionar conta"); new_account.get_style_context().add_class("card-action"); new_account.connect("clicked",self.add_profile_for_agent,agent,combo)
+        header.pack_start(badge,False,False,0); header.pack_start(provider_label,True,True,0); header.pack_end(status,False,False,0)
+        card_name=Gtk.Label(xalign=0); card_name.set_max_width_chars(27); card_name.set_ellipsize(Pango.EllipsizeMode.END); card_name.get_style_context().add_class("agent-card-name")
+        card_role=Gtk.Label(xalign=0); card_role.set_max_width_chars(34); card_role.set_line_wrap(True); card_role.set_lines(2); card_role.set_ellipsize(Pango.EllipsizeMode.END); card_role.get_style_context().add_class("agent-card-role")
+        card_account=Gtk.Label(xalign=0); card_account.set_max_width_chars(34); card_account.set_ellipsize(Pango.EllipsizeMode.END); card_account.get_style_context().add_class("agent-card-meta")
+        card_model=Gtk.Label(xalign=0); card_model.set_max_width_chars(34); card_model.set_ellipsize(Pango.EllipsizeMode.END); card_model.get_style_context().add_class("agent-card-meta")
+        card_persona=Gtk.Label(xalign=0); card_persona.set_max_width_chars(34); card_persona.set_ellipsize(Pango.EllipsizeMode.END); card_persona.get_style_context().add_class("agent-card-meta")
+        flags=Gtk.Label(xalign=0); flags.get_style_context().add_class("agent-card-flags")
+        hint=Gtk.Label(label="Clique para configurar",xalign=0); hint.get_style_context().add_class("agent-card-hint")
+        outer.pack_start(header,False,False,0); outer.pack_start(card_name,False,False,0); outer.pack_start(card_role,False,False,0); outer.pack_start(card_account,False,False,0); outer.pack_start(card_model,False,False,0); outer.pack_start(card_persona,False,False,0); outer.pack_end(hint,False,False,0); outer.pack_end(flags,False,False,0)
         row.add(outer); self.session_list.add(row)
         spec={"agent":agent,"account":combo,"model":model,"name":name,"role":role,"row":row,"enabled":enabled,
-              "auto_mode":auto_mode,"skin":skin,"persona":persona,"status_label":status,"card":outer,"editable":(combo,model,name,role,persona,skin,new_account,auto_mode)}; self.session_specs.append(spec)
+              "auto_mode":auto_mode,"skin":skin,"persona":persona,"status_label":status,"card":outer,"editable":(combo,model,name,role,persona,skin,new_account,auto_mode),
+              "summary_widgets":(card_name,card_role,card_account,card_model,card_persona,flags),"new_account":new_account}; self.session_specs.append(spec); row._central_spec=spec
         spec["browser_access"]=browser_access; spec["editable"]=spec["editable"]+(browser_access,)
         enabled.connect("notify::active",lambda switch,_prop,s=spec:self.toggle_session(s))
-        auto_mode.connect("toggled",lambda *_args:self.persist_state())
-        browser_access.connect("toggled",lambda *_args:self.persist_state())
+        auto_mode.connect("toggled",lambda *_args,s=spec:(self.refresh_session_card(s),self.persist_state()))
+        browser_access.connect("toggled",lambda *_args,s=spec:(self.refresh_session_card(s),self.persist_state()))
         self.lembrar_conta(combo)
         combo.connect("changed",lambda *_args:self.refresh_grid_summary())
-        for widget,signal in ((combo,"changed"),(model,"changed"),(persona,"changed"),(skin,"changed"),(name,"changed"),(role,"changed")):widget.connect(signal,lambda *_args:self.persist_state())
+        for widget,signal in ((combo,"changed"),(model,"changed"),(persona,"changed"),(skin,"changed"),(name,"changed"),(role,"changed")):widget.connect(signal,lambda *_args,s=spec:(self.refresh_session_card(s),self.persist_state()))
         self.toggle_session(spec,persist=False); self.session_list.show_all(); self.refresh_grid_summary(); self.persist_state()
+    def refresh_session_card(self,spec):
+        if "summary_widgets" not in spec:return
+        card_name,card_role,card_account,card_model,card_persona,flags=spec["summary_widgets"]
+        card_name.set_text(spec["name"].get_text().strip() or "Agente sem nome")
+        card_role.set_text(spec["role"].get_text().strip() or "Sem função definida")
+        card_account.set_text(f"CONTA   {spec['account'].get_active_text() or 'não selecionada'}")
+        card_model.set_text(f"MODELO   {spec['model'].get_active_text() or 'automático'}")
+        card_persona.set_text(f"PERSONA   {spec['persona'].get_active_text() or 'nenhuma'}")
+        active_flags=[]
+        if spec["browser_access"].get_active():active_flags.append("NAVEGADOR")
+        if spec["agent"] in ("codex","gemini") and spec["auto_mode"].get_active():active_flags.append("AUTO MODE")
+        flags.set_text("  •  ".join(active_flags) if active_flags else "CONFIGURAÇÃO PADRÃO")
+    def edit_session_dialog(self,spec):
+        widgets=(spec["account"],spec["model"],spec["name"],spec["role"],spec["persona"],spec["skin"],spec["enabled"],spec["auto_mode"],spec["browser_access"])
+        snapshot=[]
+        for widget in widgets:
+            if isinstance(widget,Gtk.ComboBox):snapshot.append(widget.get_active_id())
+            elif isinstance(widget,Gtk.Entry):snapshot.append(widget.get_text())
+            else:snapshot.append(widget.get_active())
+        dlg=Gtk.Dialog(title=f"Configurar agente · {spec['name'].get_text()}",transient_for=self,modal=True,destroy_with_parent=True)
+        dlg.add_button("Remover agente",1001); dlg.add_button("Cancelar",Gtk.ResponseType.CANCEL); dlg.add_button("Salvar alterações",Gtk.ResponseType.OK); dlg.set_default_size(720,610)
+        area=dlg.get_content_area(); area.set_spacing(10); area.set_margin_start(18); area.set_margin_end(18); area.set_margin_top(14); area.set_margin_bottom(14)
+        intro=Gtk.Label(label="Conta, modelo, responsabilidade e comportamento deste terminal.",xalign=0); intro.get_style_context().add_class("section-note"); area.pack_start(intro,False,False,0)
+        grid=Gtk.Grid(column_spacing=12,row_spacing=10); grid.set_column_homogeneous(True); area.pack_start(grid,True,True,0)
+        def attach(label,widget,column,row,width=1):
+            box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=4); caption=Gtk.Label(label=label.upper(),xalign=0); caption.get_style_context().add_class("field-caption"); box.pack_start(caption,False,False,0); box.pack_start(widget,False,False,0); grid.attach(box,column,row,width,1)
+        attach("Conta",spec["account"],0,0); attach("Modelo",spec["model"],1,0); attach("Nome na grade",spec["name"],0,1); attach("Função / responsabilidade",spec["role"],1,1); attach("Persona / System Prompt",spec["persona"],0,2,2); attach("Visual do mascote",spec["skin"],0,3,2)
+        options=Gtk.Box(spacing=12); options.pack_start(Gtk.Label(label="Agente ativo"),False,False,0); options.pack_start(spec["enabled"],False,False,0); options.pack_start(spec["browser_access"],False,False,0)
+        if spec["agent"] in ("codex","gemini"):options.pack_start(spec["auto_mode"],False,False,0)
+        grid.attach(options,0,4,2,1); grid.attach(spec["new_account"],0,5,1,1)
+        dlg.show_all(); response=dlg.run()
+        # Esses controles pertencem ao agente, não ao diálogo. Solte-os antes de destruir a janela.
+        for widget in widgets+(spec["new_account"],):
+            parent=widget.get_parent()
+            if parent:parent.remove(widget)
+        dlg.destroy()
+        if response==1001:self.remove_session(None,spec["row"],spec["account"]); return
+        if response!=Gtk.ResponseType.OK:
+            for widget,value in zip(widgets,snapshot):
+                if isinstance(widget,Gtk.ComboBox):widget.set_active_id(value)
+                elif isinstance(widget,Gtk.Entry):widget.set_text(value)
+                else:widget.set_active(value)
+        self.refresh_session_card(spec); self.persist_state()
     def toggle_session(self,spec,persist=True):
         active=spec["enabled"].get_active()
         spec["status_label"].set_text("ATIVO" if active else "PAUSADO")
@@ -2130,6 +2664,7 @@ class MainWindow(Gtk.Window):
         if active:context.remove_class("agent-disabled")
         else:context.add_class("agent-disabled")
         for widget in spec["editable"]:widget.set_sensitive(active)
+        self.refresh_session_card(spec)
         self.refresh_grid_summary()
         if persist:self.persist_state()
     def remove_session(self,_button,row,combo):
@@ -2227,6 +2762,9 @@ class MainWindow(Gtk.Window):
         10 s, com 24 VTEs animando junto). Agora a leitura vai para uma thread e so a atualizacao
         dos rotulos volta para o main loop."""
         if not hasattr(self,"usage_list"):return True
+        # A varredura percorre históricos JSONL de todas as contas; fora da página de
+        # consumo ela não traz nenhum benefício visual e só compete com VTE/WebKit por I/O.
+        if hasattr(self,"page_stack") and self.page_stack.get_visible_child_name()!="consumo":return True
         if getattr(self,"lendo_uso",False):return True      # ciclo anterior ainda rodando
         self.lendo_uso=True; perfis=list(self.profiles)
         def trabalhar():
@@ -2325,9 +2863,11 @@ class MainWindow(Gtk.Window):
         dlg=Gtk.MessageDialog(transient_for=self,message_type=Gtk.MessageType.WARNING,buttons=Gtk.ButtonsType.OK,text=text); dlg.run(); dlg.destroy()
 
 def main():
-    css=Gtk.CssProvider(); css.load_from_path(str(APP_DIR/"theme.css"))
+    css=Gtk.CssProvider(); css.load_from_path(str(DATA_DIR/"theme.css"))
     Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(),css,Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
-    window=MainWindow(); window.connect("destroy",Gtk.main_quit); window.show_all()
+    window=MainWindow(); window.connect("destroy",Gtk.main_quit); window.maximize(); window.show_all()
+    # Alguns gerenciadores ignoram o pedido feito antes do primeiro frame; repita no idle.
+    GLib.idle_add(lambda:(window.maximize(),False)[1])
     try:Gtk.main()
     except KeyboardInterrupt:
         # Ctrl+C é encerramento solicitado pelo usuário, não erro da aplicação.

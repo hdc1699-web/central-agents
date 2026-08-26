@@ -9,3 +9,21 @@ __pycache__/
 graphify-out/
 ANALISE-BUGS-GARGALOS.md
 .DS_Store
+
+# Arquivos temporários gerados pelo empacotamento Debian.
+/debian/.debhelper/
+/debian/central-agents/
+/debian/debhelper-build-stamp
+/debian/files
+/debian/*.debhelper.log
+/debian/*.substvars
+
+# Instalador gerado pelo Inno Setup.
+/packaging/windows/output/
+
+# Ambiente e artefatos da aplicação nativa para Windows.
+/apps/windows/.venv/
+/apps/windows/build/
+/apps/windows/dist/
+/apps/windows/src/*.egg-info/
+/apps/windows/frontend/node_modules/

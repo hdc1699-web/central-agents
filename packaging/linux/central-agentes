@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+
+exec python3 /usr/lib/central-agents/central_agents_ctl.py "$@"

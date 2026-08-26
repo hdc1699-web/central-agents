@@ -23,6 +23,15 @@ uma textura de teias digitais em bits. O tema fica em `theme.css` e o fundo em
   de leitura de cache. Os números vêm dos logs locais e são marcados separadamente
   da cota Pro/Max, cujo percentual não possui API pública oficial da Anthropic.
 - O painel atualiza automaticamente a cada 10 segundos.
+- A Central também mantém um histórico independente por Ambiente em
+  `~/.local/share/central-agentes/consumo-workspaces.json`. Cada execução é
+  identificada por provedor, conta e worktree para que retomar a mesma missão
+  não conte os tokens novamente. O resumo mostra total acumulado, registros dos
+  últimos 7 dias, papéis/agentes e modelos que mais consumiram.
+- As amostras são gravadas no máximo uma vez por minuto durante atividade e a
+  cada 15 minutos sem mudança, evitando crescimento desnecessário do arquivo.
+  São métricas locais: Claude e Codex são contabilizados pelos logs; Gemini/
+  Antigravity continuará sem tokens até o CLI oferecer esse dado localmente.
 - Contas podem ser conectadas, editadas e removidas na tela inicial.
 - Cada conta guarda um modelo padrão e um modelo padrão para subordinados,
   escolhidos em listas compatíveis com Claude ou Codex.
@@ -146,6 +155,40 @@ normal do terminal é preservada.
 O total local é informativo. O limite oficial é definido pelo serviço; quando o
 Codex registra o percentual do plano, ele também aparece no painel.
 
+## Repositório de arquivos da sessão
+
+O rodapé do painel possui a gaveta compacta **📎 Arquivos**. Ela reúne, por
+agente, documentos e artefatos criados ou alterados na worktree, inclusive
+arquivos ainda não commitados e arquivos presentes nos commits feitos durante a
+sessão. Relatórios, PDFs, documentos Office, planilhas, apresentações, imagens,
+HTML e arquivos de texto são reconhecidos.
+
+A gaveta usa uma lista compacta no estilo do Explorer do VS Code. A linha
+inteira representa o arquivo e pode ser arrastada para uma pasta, navegador ou
+Slack. O sistema publica o arquivo real, não apenas o texto do caminho.
+
+Ao expandir a gaveta, ela se transforma em um **Explorer integrado e
+redimensionável**:
+
+- **Entregas da sessão** agrupa documentos pelo agente que os produziu.
+- **Worktrees Git dos agentes** mostra a árvore real de código de cada terminal,
+  identificada pelo nome do agente e pela branch isolada.
+- Pastas são carregadas somente quando expandidas; `.git`, `node_modules`,
+  builds e caches não são varridos.
+- Código e textos abrem em preview interno com numeração de linhas; imagens são
+  exibidas dentro da Central.
+- O cabeçalho do preview permite copiar o caminho ou abrir no aplicativo
+  externo. Arraste o divisor superior para dar mais ou menos espaço ao Explorer.
+
+Cada agente também recebe a variável `CENTRAL_AGENTS_OUTPUT_DIR` e uma instrução
+para copiar entregas destinadas ao usuário para a pasta oficial da sessão em
+`~/.local/share/central-agentes/arquivos/`. Código-fonte permanece na worktree.
+
+- Dê clique duplo em um arquivo para abri-lo no aplicativo padrão.
+- Use **Abrir pasta** para acessar o repositório da sessão no gerenciador de
+  arquivos.
+- Arraste um item da gaveta para o Nautilus, navegador ou Slack.
+
 ## Navegador embutido
 
 Cada card possui a flag **NAVEGADOR**. Quando habilitada, o agente pode usar
@@ -154,6 +197,30 @@ interativos, clicar, preencher campos e tirar screenshots. O WebKit aparece na
 mesma janela, à direita, e o divisor pode ser arrastado; a grade se reorganiza no
 espaço restante. Antes de cada ação, o mascote responsável lança uma pedra,
 tomate ou patinho em direção à aba.
+
+O usuário também pode abrir o painel pelo botão permanente **Aplicações** no
+rodapé da grade. O painel oferece voltar, avançar, recarregar, URL manual e
+abertura no navegador do sistema.
+
+A Central procura, a cada poucos segundos, servidores TCP iniciados dentro das
+worktrees da sessão. O seletor **Aplicações em execução** mostra o nome obtido do
+`package.json`, a porta e o agente responsável, permitindo alternar rapidamente
+entre vários fronts. Processos fora das pastas dos agentes não são exibidos.
+
+## Desempenho com várias sessões
+
+A Central limita trabalho periódico para que o custo não cresça de forma
+agressiva ao abrir mais grades:
+
+- callbacks iniciais executam uma única vez; timers posteriores respeitam seus
+  intervalos, sem loops de `idle` ocupando um núcleo inteiro;
+- apenas o painel visível anima mascotes a 4 fps; sessões ocultas atualizam o
+  estado uma vez por segundo e não redesenham;
+- o WebKit do navegador só é criado quando o navegador é realmente aberto;
+- cada VTE mantém até 8 mil linhas de histórico;
+- varreduras Git completas só ocorrem com o Explorer aberto;
+- consumo, aplicações locais, checkpoints e estado dos mascotes usam intervalos
+  desacoplados e mais econômicos.
 
 ```bash
 central-agentes browser open http://localhost:3000
@@ -282,7 +349,84 @@ comando de resposta, e o título do quadrante mostra `• msg de <remetente>`.
 Quebras de linha viram espaços para não disparar envios parciais no prompt do
 agente. Agentes encerrados ficam fora de `broadcast` e de `--to all`.
 
-## Executar
+## Instalar no Ubuntu
+
+O pacote Debian instala a interface, o comando de controle e o atalho **Central
+de Agentes** no menu de aplicativos. No terminal, entre na pasta que contém o
+arquivo `.deb` e execute:
+
+```bash
+sudo apt install ./central-agents_0.1.0_all.deb
+```
+
+O `apt` também instala as dependências declaradas pelo pacote. Depois, abra pelo
+menu ou execute explicitamente o lançador instalado:
+
+```bash
+/usr/bin/central-agents-gui
+```
+
+Para atualizar, instale o arquivo `.deb` da versão nova com o mesmo comando. O
+gerenciador de pacotes substituirá os arquivos do programa sem apagar as
+configurações do usuário.
+
+Para remover o programa:
+
+```bash
+sudo apt remove central-agents
+```
+
+Os dados pessoais em `~/.config/central-agents/` permanecem disponíveis para
+uma instalação futura.
+
+### Construir o pacote a partir do código-fonte
+
+Instale as ferramentas de construção:
+
+```bash
+sudo apt update
+sudo apt install -y build-essential debhelper lintian desktop-file-utils
+```
+
+Na raiz do repositório, gere e valide o pacote:
+
+```bash
+dpkg-buildpackage -b -us -uc
+lintian ../central-agents_0.1.0_amd64.changes
+```
+
+O arquivo instalável será criado na pasta acima do repositório como
+`central-agents_0.1.0_all.deb`.
+
+No WSL, mantenha o repositório no filesystem do Ubuntu, por exemplo em
+`~/projetos/central-agents`. Pastas montadas a partir do Windows, como `/mnt/c`,
+podem não representar corretamente as permissões exigidas pelo empacotador.
+
+### Migrar uma instalação manual anterior
+
+Versões anteriores do instalador para WSL criavam lançadores em `~/.local/bin`.
+Confira se eles ainda têm prioridade sobre os comandos do pacote:
+
+```bash
+type -a central-agents-gui
+type -a central-agentes
+```
+
+Se o primeiro resultado estiver em `~/.local/bin`, preserve os lançadores
+antigos como backup e atualize o cache do shell:
+
+```bash
+mv ~/.local/bin/central-agents-gui ~/.local/bin/central-agents-gui.anterior
+mv ~/.local/bin/central-agentes ~/.local/bin/central-agentes.anterior
+hash -r
+```
+
+Depois disso, os comandos devem apontar para `/usr/bin`.
+
+### Executar sem instalar
+
+Durante o desenvolvimento, a Central também pode ser iniciada diretamente da
+raiz do repositório:
 
 ```bash
 ./abrir-central.sh

@@ -10,6 +10,8 @@ from gi.repository import Gdk, GLib, Gtk, Pango
 import mascote
 
 APP_DIR=Path(__file__).resolve().parent
+DATA_DIR=Path(os.environ.get("CENTRAL_AGENTS_DATA_DIR","/usr/share/central-agents"))
+if not DATA_DIR.is_dir():DATA_DIR=APP_DIR
 STATE_FILE=Path.home()/".local/state/central-agentes/mascotes.json"
 LOCK_FILE=Path(f"/tmp/central-agentes-mascotes-{os.getuid()}.lock")
 SOCKET_PADRAO=Path(f"/tmp/central-agentes-{os.getuid()}.sock")
@@ -76,7 +78,9 @@ class FloatingMascots(Gtk.Window):
         self.aviso.get_style_context().add_class("floating-aviso"); self.aviso.set_no_show_all(True)
         outer.pack_start(self.aviso,False,False,0)
         self.connect("destroy",lambda *_:Gtk.main_quit()); self.show_all()
-        GLib.timeout_add(350,self.refresh); GLib.timeout_add(80,self.animate); self.refresh()
+        # O arquivo de estado agora recebe heartbeat a cada segundo; ler 3x mais rápido só
+        # repetia JSON, reconstrução de labels e desenhos idênticos.
+        GLib.timeout_add_seconds(1,self.refresh); GLib.timeout_add(250,self.animate); self.refresh()
 
     # ---------- janela ----------
     def drag(self,_widget,event):
@@ -310,7 +314,7 @@ def main():
     lock=LOCK_FILE.open("w")
     try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     except BlockingIOError:return 0
-    css=Gtk.CssProvider(); css.load_from_path(str(APP_DIR/"theme.css"))
+    css=Gtk.CssProvider(); css.load_from_path(str(DATA_DIR/"theme.css"))
     Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(),css,Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
     window=FloatingMascots(); window._lock=lock; Gtk.main(); return 0
 
